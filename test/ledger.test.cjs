@@ -1,0 +1,222 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const { IDBFactory } = require('fake-indexeddb');
+
+function memory() {
+  const data = new Map();
+  return { getItem: k => data.get(k) ?? null, setItem: (k,v) => data.set(k,v), removeItem: k => data.delete(k) };
+}
+async function app({ indexedDB = new IDBFactory(), localStorage = memory(), fetch } = {}) {
+  const scope = { indexedDB, localStorage, navigator: {}, crypto: require('node:crypto').webcrypto,
+    TextEncoder, TextDecoder, atob, btoa, fetch };
+  scope.window = scope;
+  vm.createContext(scope);
+  for (const name of ['store','cloud']) vm.runInContext(fs.readFileSync('js/' + name + '.js', 'utf8'), scope);
+  const store = scope.WealthStore;
+  await store.ready;
+  return {store, cloud:scope.WealthCloud, localStorage};
+}
+const account = (s,name,currency,initialAmount=0,type='BANK') => s.addAccount({name,currency,initialAmount,type});
+const balance = (s,a) => s.getState().accounts.find(x=>x.id===a.id).balances[0].amount;
+const init = s => s.completeOnboarding('MOP',false);
+const expense = (s,a,amount,title) => s.addTransaction({type:'EXPENSE',accountId:a.id,balanceId:a.balances[0].id,amount,currency:a.balances[0].currency,title});
+
+test('foreign-currency settlements, wallet funding and precision preserve net worth', async () => {
+  const {store:s}=await app(); init(s);
+  const bank=account(s,'Bank','MOP',2000), wallet=account(s,'Wallet','USD',0,'EWALLET');
+  const loan=s.addTransaction({type:'RECEIVABLE',accountKind:'ACCOUNT',accountId:bank.id,balanceId:bank.balances[0].id,
+    amount:100,currency:'USD',settledAmount:803,settledCurrency:'MOP'});
+  const settle=s.settleLoan(loan.id,'ACCOUNT',bank.id,bank.balances[0].id);
+  assert.equal(settle.settledAmount,803);assert.equal(settle.settledCurrency,'MOP');assert.equal(balance(s,bank),2000);
+  s.deleteTransaction(settle.id);assert.equal(balance(s,bank),1197);s.deleteTransaction(loan.id);
+  const topup=s.topUpEWallet(bank.id,bank.balances[0].id,wallet.id,wallet.balances[0].id,100);
+  assert.equal(balance(s,bank),1197);assert.equal(balance(s,wallet),100);s.deleteTransaction(topup.id);
+  s.setBaseCurrency('USD');assert.equal(s.convertToBase(10000,'JPY'),66);
+  s.updateFxRate('JPY',0.006123);assert.equal(s.convertToBase(10000,'JPY'),61.23);
+  await s.flush();
+});
+
+test('paid card charges stay settled through later cycles, partial payments and reversal',async()=>{
+  const {store:s}=await app();init(s);
+  const bank=account(s,'Bank','MOP',1000),card=s.addCard({name:'Card',currency:'MOP'});
+  const [one,two]=s.getState().pools;
+  function charge(pool,amount,bucket='UNBILLED'){s.addTransaction({type:'EXPENSE',accountKind:'CARD',accountId:card.id,
+    amount,currency:'MOP',billingBucket:bucket,poolId:pool.id})}
+  function pay(amount){s.payCardBill(card.id,[{amount,fromAccountId:bank.id,fromBalanceId:bank.balances[0].id}],'BILLED_FIRST')}
+  const totals=()=>Object.fromEntries(s.getCardPoolBreakdown(card.id,'BILLED').pools.map(p=>[p.poolId,p.amount]));
+  charge(one,100);s.closeCardStatement(card.id);pay(100);charge(two,100);s.closeCardStatement(card.id);
+  assert.deepEqual(totals(),{[two.id]:100});pay(40);assert.deepEqual(totals(),{[two.id]:60});
+  s.deleteTransaction(s.getState().transactions[0].id);assert.deepEqual(totals(),{[two.id]:100});await s.flush();
+});
+
+test('broker holdings are scoped and the same statement updates one snapshot',async()=>{
+  const {store:s}=await app();init(s);
+  const [a,b]=['A','B'].map(n=>account(s,n,'USD',0,'BROKER'));
+  const statement=(id,shares)=>s.parseBrokerSyncPayload({broker:'DEMO',accountRef:id,statementDate:'2024-01-31',
+    positions:[{ticker:'DEMO',shares,costBasis:10*shares,marketValue:12*shares,currency:'USD'}]});
+  s.applyBrokerSync(statement('A',10),{brokerAccountId:a.id});
+  const bStmt=statement('B',3);
+  assert.equal(s.previewBrokerSync(bStmt,b.id).positionDiffs[0].action,'CREATE');
+  s.applyBrokerSync(bStmt,{brokerAccountId:b.id});s.applyBrokerSync(bStmt,{brokerAccountId:b.id});
+  assert.equal(s.getState().investments.length,2);assert.equal(s.getState().wealthSnapshots.length,2);
+  const close=s.parseBrokerSyncPayload({broker:'DEMO',accountRef:'B',statementDate:'2024-02-29',closedPositions:[{ticker:'DEMO',currency:'USD',realizedPnl:5}]});
+  s.applyBrokerSync(close,{brokerAccountId:b.id});s.applyBrokerSync(close,{brokerAccountId:b.id});
+  assert.equal(s.getState().investments.find(i=>i.linkedAccountId===a.id).shares,10);
+  assert.equal(s.getState().transactions.length,0);await s.flush();
+});
+
+test('FPDA offsets on a medical-only premium reverse exactly',async()=>{
+  const {store:s}=await app();init(s);
+  const source=s.addInvestment({name:'Demo A',type:'INSURANCE',currency:'MOP',fpdaBalance:100,cumulativeDividends:120});
+  const target=s.addInvestment({name:'Demo B',type:'INSURANCE',currency:'MOP'});
+  const bank=account(s,'Bank','MOP',100);
+  s.payPolicyPremium({policyId:target.id,savingsAmount:0,medicalAmount:50,accountKind:'ACCOUNT',fromAccountId:bank.id,
+    fromBalanceId:bank.balances[0].id,fpdaSourcePolicyId:source.id,fpdaRedeemAmount:40});
+  s.deleteTransaction(s.getState().transactions[0].id);
+  const restored=s.getState().investments.find(i=>i.id===source.id);
+  assert.equal(restored.fpdaBalance,100);assert.equal(restored.cumulativeDividends,120);
+  assert.equal(restored.cumulativeRedeemed,0);assert.equal(balance(s,bank),100);await s.flush();
+});
+
+test('restore validates before writing and keeps an atomic recovery point',async()=>{
+  const {store:s}=await app();init(s);const a=account(s,'Bank','USD',50);const old=s.exportJSON();
+  expense(s,a,5,'sample');await s.flush();
+  await assert.rejects(s.importJSON('{"positions":[]}'));assert.equal(balance(s,a),45);
+  await s.importJSON(old);assert.equal(balance(s,a),50);assert.equal((await s.readRecovery()).transactions.length,1);
+});
+
+test('stale browser tab cannot overwrite a committed ledger or its mirror',async()=>{
+  const shared={indexedDB:new IDBFactory(),localStorage:memory()};
+  const {store:a}=await app(shared);init(a);await a.flush();
+  const {store:b}=await app(shared);
+  a.addTransaction({title:'A',amount:1});b.addTransaction({title:'B',amount:2});
+  const result=await Promise.allSettled([a.flush(),b.flush()]);
+  assert.equal(result.filter(r=>r.status==='rejected').length,1);
+  const loser=result[0].status==='rejected'?a:b;assert.equal(loser.getStorageStats().phase,'error');
+  const {store:fresh}=await app(shared);assert.equal(fresh.getState().transactions.length,1);
+  assert.notEqual(fresh.getState().transactions[0].title,loser.getState().transactions[0].title);
+});
+
+function github() {
+  let current=null, seq=0;
+  const history=new Map();
+  const clone=v=>JSON.parse(JSON.stringify(v));
+  async function fetch(url, opts) {
+    const path=new URL(url).pathname, body=opts.body?JSON.parse(opts.body):null;
+    const reply=v=>({ok:true,status:200,json:async()=>clone(v)});
+    if(path==='/user')return reply({login:'demo'});
+    if(path==='/gists' && !body)return reply(current?[current]:[]);
+    if(path==='/gists' || (path==='/gists/mock' && opts.method==='PATCH')){
+      if (!current)current={id:'mock',public:body.public,owner:{login:'demo'},files:{}};
+      for(const [k,v] of Object.entries(body.files)){if(v===null)delete current.files[k];else current.files[k]=v;}
+      const version='revision-'+(++seq);current.history=[{version}];history.set(version,clone(current));return reply(current);
+    }
+    if(path==='/gists/mock')return reply(current);
+    if(path.startsWith('/gists/mock/'))return reply(history.get(path.split('/').pop()));
+    throw new Error('unexpected mocked route');
+  }
+  return {fetch,head:()=>current};
+}
+test('encrypted backups rekey all years, detect divergence, reject missing shards and public destinations',async()=>{
+  const gh=github(), A=await app({fetch:gh.fetch}), B=await app({fetch:gh.fetch});init(A.store);
+  for(const year of ['2024','2025']) A.store.addTransaction({date:year+'-01-01',title:'demo',amount:1});
+  const connect=(client,passphrase,gistId='')=>client.cloud.testAndConnect({token:'fixture-token',passphrase,gistId});
+  await assert.rejects(connect(A,''));await connect(A,'first');
+  assert.ok(!A.localStorage.getItem('wealth_cloud_cfg_v1').includes('fixture-token'));
+  assert.ok(!A.localStorage.getItem('wealth_cloud_cfg_v1').includes('first'));
+  await connect(A,'second','mock');await A.cloud.pushToCloud();
+  await assert.rejects(B.cloud.pullFromCloud({token:'fixture',gistId:'mock',passphrase:'first'}));
+  await B.cloud.pullFromCloud({token:'fixture',gistId:'mock',passphrase:'second'});
+  assert.equal(B.store.getState().transactions.length,2);
+  A.store.addTransaction({title:'A only',amount:3});await A.cloud.pushToCloud();
+  B.store.addTransaction({title:'B only',amount:4});assert.ok((await B.cloud.pushToCloud()).conflict);
+  const files=gh.head().files;
+  const yearFile=Object.keys(files).find(k=>k.endsWith('tx_2024.json'));
+  delete files[yearFile];const local=B.store.exportJSON();await assert.rejects(B.cloud.pullFromCloud());
+  assert.equal(B.store.exportJSON(),local);
+  gh.head().public=true;await assert.rejects(connect(A,'second','mock'));await assert.rejects(A.cloud.pushToCloud());
+});
+
+test('reports translate historical bases and aggregate individual policies without replaying duplicate statements', async () => {
+  const {store:s}=await app(); init(s);
+  const policy=(id,value)=>({policyNo:id,name:id,accountValue:value,principal:value,currency:'MOP',policyKind:'SAVINGS'});
+  const sync=(date,policies)=>s.applyPolicySync(s.parseStatementSyncPayload({schema:'wealth-policy-sync-v1',statementDate:date,policies}));
+  sync('2024-01-01',[policy('DEMO-A',100),policy('DEMO-B',250)]);sync('2024-02-01',[policy('DEMO-A',120)]);
+  const statement=s.parseBrokerSyncPayload({broker:'Fixture',accountRef:'Demo',statementDate:'2024-01-03',
+    positions:[{ticker:'DEMO',currency:'MOP',shares:1,marketValue:803,costBasis:803}],
+    periodSummary:{netDividends:[{currency:'MOP',net:12}]}});
+  s.applyBrokerSync(statement,{});s.applyBrokerSync(statement,{});
+  function report(){return s.getStatementPerformance(s.getState(),{bounded:false},'ALL')}
+  assert.equal(report().endingValueBase,1173);assert.equal(report().sumPeriodDivBase,12);
+  s.setBaseCurrency('USD');assert.ok(Math.abs(report().endingValueBase-1173/8.03)<0.02);
+  assert.equal(report().sumPeriodDivBase,1.49);await s.flush();
+});
+
+test('legacy backups retain account identity and payment behavior without embedding personal policy numbers', async()=>{
+  const {store:s}=await app();init(s);
+  const policy=s.addInvestment({type:'INSURANCE',name:'Demo',policyKind:'ILAS',policyNo:'DEMO-POLICY-X',currency:'MOP'});
+  s.payPolicyPremium({policyId:policy.id,savingsAmount:50,addValueEqualSavings:false});
+  const backup=JSON.parse(s.exportJSON());
+  delete backup.investments[0].premiumAddsValue;delete backup.meta.fxPrecision;
+  for(const cur of Object.keys(backup.meta.fxRates)) backup.meta.fxRates[cur]=Number(backup.meta.fxRates[cur].toFixed(2))||1;
+  const restore=await s.importJSON(JSON.stringify(backup));
+  assert.equal(restore.investments[0].policyNo,'DEMO-POLICY-X');assert.equal(restore.investments[0].premiumAddsValue,false);
+  assert.equal(restore.meta.fxRates.JPY,0.053);
+  s.updateInvestment(policy.id,{premiumAddsValue:true});assert.equal(s.getState().investments[0].premiumAddsValue,true);
+  await s.flush();
+});
+
+test('a failed fallback save stays visible, retains edits and can be retried',async()=>{
+  const local=memory();
+  const locks={request:async(key,fn)=>fn()};const scope={window:null,navigator:{locks},localStorage:local};scope.window=scope;
+  vm.createContext(scope);vm.runInContext(fs.readFileSync('js/store.js','utf8'),scope);
+  const s=scope.WealthStore;await s.ready;init(s);await s.flush();
+  const set=local.setItem;local.setItem=()=>{throw new Error('QuotaExceededError')};
+  s.addTransaction({title:'pending',amount:7});await assert.rejects(s.flush());assert.equal(s.getStorageStats().phase,'error');
+  assert.equal(JSON.parse(s.exportJSON()).transactions[0].title,'pending');assert.equal(s.runDiagnostics().at(-1).ok,false);
+  local.setItem=set;await s.retrySave();assert.equal(s.getStorageStats().phase,'saved');
+  assert.equal(JSON.parse(local.getItem('wealth_pwa_state_v19')).transactions[0].title,'pending');
+});
+
+test('legacy cleartext Gist can be restored and migrated to encrypted yearly files',async()=>{
+  const gh=github(), a=await app({fetch:gh.fetch});init(a.store);a.store.addTransaction({date:'2024-01-03',amount:2});
+  const st=JSON.parse(a.store.exportJSON()), txs=st.transactions;delete st.transactions;
+  const json=JSON.stringify(txs);let hash=2166136261;
+  for(let i=0;i<json.length;i++)hash=Math.imul(hash^json.charCodeAt(i),16777619);
+  const manifest={schema:'wealth-gist-v1',years:['2024'],txCount:1,encrypted:false,
+    yearHashes:{2024:(hash>>>0).toString(36)+'_'+json.length},updatedAt:st.meta.updatedAt};
+  await gh.fetch('https://api.github.com/gists',{method:'POST',body:JSON.stringify({public:false,files:{
+    'wealth_manifest.json':{content:JSON.stringify(manifest)},'wealth_core.json':{content:JSON.stringify(st)},'tx_2024.json':{content:json}
+  }})});
+  await a.cloud.pullFromCloud({token:'fixture',gistId:'mock',passphrase:''});
+  assert.equal(a.store.getState().transactions.length,1);
+  await a.cloud.testAndConnect({token:'fixture',gistId:'mock',passphrase:'next'});
+  assert.ok((await a.cloud.pushToCloud()).ok);assert.ok(!gh.head().files['wealth_core.json']);assert.ok(!gh.head().files['tx_2024.json']);
+  const b=await app({fetch:gh.fetch});await b.cloud.pullFromCloud({token:'fixture',gistId:'mock',passphrase:'next'});
+  assert.equal(b.store.getState().transactions.length,1);
+});
+
+test('two concurrent devices retain both encrypted branches and require explicit conflict resolution',async()=>{
+  const gh=github();let releases=[], waitForBoth=false;
+  const fetch=async(url,opts)=>{
+    if(waitForBoth && opts.method==='PATCH'){
+      await new Promise(resolve=>{releases.push(resolve);if(releases.length===2){waitForBoth=false;releases.forEach(fn=>fn())}});
+    }
+    return gh.fetch(url,opts);
+  };
+  const a=await app({fetch}),b=await app({fetch});init(a.store);
+  await a.cloud.testAndConnect({token:'test',passphrase:'fixture'});
+  await b.cloud.pullFromCloud({token:'test',passphrase:'fixture',gistId:'mock'});
+  a.store.addTransaction({amount:1,title:'branch A'});b.store.addTransaction({amount:2,title:'branch B'});
+  waitForBoth=true;const results=await Promise.all([a.cloud.pushToCloud(),b.cloud.pushToCloud()]);
+  assert.ok(results.some(r=>r.conflict));
+  const heads=Object.keys(gh.head().files).filter(k=>k.startsWith('head_'));assert.equal(heads.length,2);
+  for(const key of heads){const head=JSON.parse(gh.head().files[key].content);
+    assert.ok(gh.head().files['device_'+head.writer+'_tx_'+head.years[0]+'.json']);}
+  const conflict=await b.cloud.pushToCloud();assert.ok(conflict.conflict);
+  assert.ok((await b.cloud.pushToCloud({force:true,expectedVersion:conflict.remoteManifest.expectedVersion})).ok);
+  await a.cloud.pullFromCloud();assert.equal(a.store.getState().transactions[0].title,'branch B');
+  assert.equal((await a.store.readRecovery()).transactions[0].title,'branch A');
+});

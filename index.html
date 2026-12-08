@@ -1,0 +1,491 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" data-theme="light" data-font-scale="large">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-6qU+LIyKnV2L3lrfSOo/P5sn9HFDQ2Xe5zEqHnuLtag=' 'sha256-te8y5FXfBSItaDrwB/i4dFyt3U0eFt6U302sUJBBYnI=' 'sha256-ZfnJTTETGPreWAuIEvn/tcHGT6dgva//ygSeg1TkkIU='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; worker-src 'self'; connect-src 'self' https://api.github.com https://gist.githubusercontent.com https://gist.github.com; object-src 'none'; base-uri 'self'; form-action 'none'" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Wealth" />
+  <meta name="theme-color" content="#F2F4F8" />
+  <meta name="color-scheme" content="light" />
+  <!-- Wealth PWA Stage 6 r12 -->
+  <title>Wealth · 個人財務管理</title>
+  <link rel="manifest" href="./manifest.json?v=2.2-stage6-r13" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=2.2-stage6-r13" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png?v=2.2-stage6-r13" />
+  <script>
+    (function initThemeEarly() {
+      var mode = 'light';
+      try {
+        var savedTheme = localStorage.getItem('wealth_theme_mode_v1');
+        if (savedTheme === 'dark' || savedTheme === 'light') {
+          mode = savedTheme;
+        } else {
+          var raw = localStorage.getItem('wealth_pwa_state_v19');
+          if (raw) {
+            var parsed = JSON.parse(raw);
+            if (parsed && parsed.meta && (parsed.meta.theme === 'dark' || parsed.meta.theme === 'light')) {
+              mode = parsed.meta.theme;
+            }
+          }
+        }
+      } catch (e) {}
+      document.documentElement.setAttribute('data-theme', mode);
+      var metaTheme = document.querySelector('meta[name="theme-color"]');
+      if (metaTheme) metaTheme.setAttribute('content', mode === 'dark' ? '#000000' : '#F2F4F8');
+      var metaBar = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+      if (metaBar) metaBar.setAttribute('content', mode === 'dark' ? 'black-translucent' : 'default');
+      var metaCS = document.querySelector('meta[name="color-scheme"]');
+      if (metaCS) metaCS.setAttribute('content', mode === 'dark' ? 'dark' : 'light');
+      var fScale = 'large';
+      try {
+        var savedScale = localStorage.getItem('wealth_font_scale_v1');
+        if (savedScale === 'normal' || savedScale === 'large') {
+          fScale = savedScale;
+        } else {
+          var raw2 = localStorage.getItem('wealth_pwa_state_v19');
+          if (raw2) {
+            var p2 = JSON.parse(raw2);
+            if (p2 && p2.meta && (p2.meta.fontScale === 'normal' || p2.meta.fontScale === 'large')) {
+              fScale = p2.meta.fontScale;
+            }
+          }
+        }
+      } catch (e2) {}
+      document.documentElement.setAttribute('data-font-scale', fScale);
+    })();
+  </script>
+  <script>
+    (function syncViewportHeight() {
+      var probeEl = null;
+      function measureSafeTop() {
+        if (!document.body) return -1;
+        if (!probeEl) {
+          probeEl = document.createElement('div');
+          probeEl.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;padding-top:env(safe-area-inset-top,0px);visibility:hidden;pointer-events:none;';
+          document.body.appendChild(probeEl);
+        }
+        var pt = parseFloat(window.getComputedStyle(probeEl).paddingTop);
+        return isNaN(pt) ? 0 : pt;
+      }
+
+      function update() {
+        var ua = navigator.userAgent || '';
+        var isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+        var isStandalone = window.navigator.standalone === true ||
+          (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+        var isLandscape = window.innerWidth > window.innerHeight;
+        var physH = isLandscape
+          ? Math.min(window.screen.width, window.screen.height)
+          : Math.max(window.screen.width, window.screen.height);
+        var innerH = window.innerHeight || document.documentElement.clientHeight || physH;
+        var safeTop = measureSafeTop();
+
+        // Distinguish iOS Edge-to-Edge (black-translucent) vs Below-Status-Bar (default) PWA WebView:
+        // In 'default' mode, iOS starts WebView BELOW the status bar (~47-62px), so safeTop is 0 and innerH < physH - 25.
+        // Forcing physH in 'default' mode overflows the bottom navigation bar off-screen!
+        var isEdgeToEdge = false;
+        if (isIOS && isStandalone) {
+          if (safeTop >= 20) {
+            isEdgeToEdge = true;
+          } else if (safeTop === -1) {
+            isEdgeToEdge = (physH - innerH) < 25;
+          } else {
+            isEdgeToEdge = false;
+          }
+        }
+
+        var h = isEdgeToEdge ? Math.max(innerH, physH) : innerH;
+        document.documentElement.style.setProperty('--app-height', h + 'px');
+        document.documentElement.setAttribute('data-standalone-ios', (isIOS && isStandalone) ? 'true' : 'false');
+        document.documentElement.setAttribute('data-ios-edge', isEdgeToEdge ? 'true' : 'false');
+        window.__VIEWPORT_DIAG__ = {
+          isIOS: isIOS,
+          isStandalone: isStandalone,
+          isEdgeToEdge: isEdgeToEdge,
+          safeTop: safeTop,
+          innerHeight: innerH,
+          screenHeight: window.screen.height,
+          appliedHeight: h
+        };
+      }
+
+      update();
+      document.addEventListener('DOMContentLoaded', update);
+      window.addEventListener('load', function() {
+        update();
+        setTimeout(update, 120);
+      });
+      window.addEventListener('resize', update);
+      window.addEventListener('orientationchange', function() { setTimeout(update, 150); });
+      window.addEventListener('focusout', function() {
+        setTimeout(update, 120);
+        setTimeout(update, 360);
+      });
+    })();
+  </script>
+  <link rel="stylesheet" href="./assets/wealth.css?v=2.2-stage6-r13" />
+  <style>
+    :root {
+      --app-height: 100dvh;
+      --safe-top-pad: max(8px, env(safe-area-inset-top, 0px));
+    }
+    html[data-ios-edge="true"] {
+      --safe-top-pad: calc(max(50px, env(safe-area-inset-top, 0px)) + 16px);
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: var(--app-height, 100dvh);
+      background-color: #F2F4F8;
+      color: #111827;
+      color-scheme: light;
+      overflow: hidden;
+      overscroll-behavior: none;
+      -webkit-tap-highlight-color: transparent;
+      -webkit-touch-callout: none;
+      -webkit-user-select: none;
+      user-select: none;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang HK", "PingFang TC", "Helvetica Neue", sans-serif;
+    }
+    #root {
+      width: 100%;
+      height: var(--app-height, 100dvh);
+      overflow: hidden;
+      background-color: #F2F4F8;
+    }
+    html[data-theme="dark"],
+    html[data-theme="dark"] body,
+    html[data-theme="dark"] #root {
+      background-color: #000000;
+      color: #F5F5F7;
+      color-scheme: dark;
+    }
+    input, textarea, select {
+      -webkit-user-select: text;
+      user-select: text;
+      box-sizing: border-box;
+    }
+    input[type="date"], input[type="time"] {
+      -webkit-appearance: none;
+      appearance: none;
+      min-width: 0;
+      max-width: 100%;
+      width: 100%;
+      display: block;
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+    .no-scrollbar::-webkit-scrollbar {
+      display: none;
+    }
+    .no-scrollbar {
+      -ms-overflow-style: none;
+      scrollbar-width: none;
+    }
+    .app-scroll-main {
+      -webkit-overflow-scrolling: touch;
+      overscroll-behavior-y: contain;
+    }
+    .safe-top {
+      padding-top: var(--safe-top-pad);
+    }
+    .safe-bottom-nav {
+      padding-bottom: max(10px, calc(env(safe-area-inset-bottom) - 6px));
+    }
+    @keyframes sheetUp {
+      from { transform: translateY(100%); opacity: 0.6; }
+      to { transform: translateY(0); opacity: 1; }
+    }
+    @keyframes popScale {
+      from { transform: scale(0.92); opacity: 0; }
+      to { transform: scale(1); opacity: 1; }
+    }
+    @keyframes fadeIn {
+      from { opacity: 0; }
+      to { opacity: 1; }
+    }
+    .anim-sheet-up {
+      animation: sheetUp 0.24s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    }
+    .anim-pop-scale {
+      animation: popScale 0.18s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+      transform-origin: bottom center;
+    }
+    .anim-fade-in {
+      animation: fadeIn 0.18s ease-out forwards;
+    }
+
+    /* ===================================================================== */
+    /* STYLE B: CRISP LIGHT THEME ENGINE (100% Module Coverage + Dark Cards) */
+    /* ===================================================================== */
+    html[data-theme="light"],
+    html[data-theme="light"] body,
+    html[data-theme="light"] #root {
+      background-color: #F2F4F8 !important;
+      color: #111827 !important;
+      color-scheme: light;
+    }
+
+    /* Page canvas, full-screen editor canvas & frozen top shields */
+    html[data-theme="light"] :is(.bg-black, .bg-\[\#0B0B0D\]):not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      background-color: #F2F4F8 !important;
+    }
+    html[data-theme="light"] .border-\[\#0B0B0D\] {
+      border-color: #F2F4F8 !important;
+    }
+
+    /* Translucent Bottom Navigation Bar */
+    html[data-theme="light"] .bg-\[\#0B0B0D\]\/95 {
+      background-color: rgba(255, 255, 255, 0.94) !important;
+      box-shadow: 0 -2px 14px rgba(15, 23, 42, 0.06);
+    }
+
+    /* Modal / Sheet / Popover Backdrops */
+    html[data-theme="light"] [data-backdrop="true"] {
+      background-color: rgba(15, 23, 42, 0.42) !important;
+    }
+
+    /* Primary Elevated Cards, Sheets, Amount Strip, Popovers & Modals */
+    html[data-theme="light"] :is(
+      .bg-\[\#111114\],
+      .bg-\[\#111116\],
+      .bg-\[\#121215\],
+      .bg-\[\#13141A\],
+      .bg-\[\#141417\],
+      .bg-\[\#151817\],
+      .bg-\[\#16161A\],
+      .bg-\[\#16161B\],
+      .bg-\[\#17171D\],
+      .bg-\[\#18181C\]\/95,
+      .bg-\[\#18181F\],
+      .bg-\[\#191920\],
+      .bg-\[\#24242B\]
+    ):not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      background-color: #FFFFFF !important;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 14px rgba(15, 23, 42, 0.04) !important;
+    }
+
+    /* Subtle Highlighted Rows & Active Transfer / Rebalance Draft Cards */
+    html[data-theme="light"] .bg-\[\#1B1B23\]:not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      background-color: #F8FAFC !important;
+    }
+    html[data-theme="light"] :is(.bg-\[\#14251F\], .bg-\[\#1B1D24\]):not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      background-color: #ECFDF5 !important;
+    }
+
+    /* Inset Panels, Inputs, Secondary Tiles & Keypad Keys */
+    html[data-theme="light"] :is(
+      .bg-black\/60,
+      .bg-black\/50,
+      .bg-black\/45,
+      .bg-black\/40,
+      .bg-black\/35,
+      .bg-black\/30,
+      .bg-\[\#1A1A1F\],
+      .bg-\[\#1C1C22\],
+      .bg-\[\#1D1D24\],
+      .bg-\[\#26262C\],
+      .bg-\[\#2C2D38\]
+    ):not([data-backdrop="true"]):not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      background-color: #F3F5F9 !important;
+      box-shadow: none !important;
+    }
+
+    /* Subtle Hover/Translucent Surface Tints */
+    html[data-theme="light"] :is(
+      .bg-white\/\[0\.03\],
+      .bg-white\/\[0\.04\],
+      .bg-white\/\[0\.05\],
+      .bg-white\/\[0\.06\],
+      .bg-white\/\[0\.07\],
+      .bg-white\/\[0\.08\]
+    ):not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      background-color: rgba(15, 23, 42, 0.045) !important;
+    }
+    html[data-theme="light"] :is(.bg-white\/10, .bg-white\/15, .bg-white\/20):not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      background-color: rgba(15, 23, 42, 0.08) !important;
+    }
+
+    /* Native iOS-Style SegmentedControl in Crisp Light */
+    html[data-theme="light"] [data-segmented="true"] {
+      background-color: #E4E8F0 !important;
+      border-color: rgba(15, 23, 42, 0.06) !important;
+      box-shadow: none !important;
+    }
+    html[data-theme="light"] [data-segmented="true"] [data-seg-active="true"] {
+      background-color: #FFFFFF !important;
+      color: #111827 !important;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12) !important;
+    }
+
+    /* High-Contrast Primary Buttons, Active Pills & Centered + FAB */
+    html[data-theme="light"] .bg-white:not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      background-color: #111827 !important;
+      color: #FFFFFF !important;
+    }
+    html[data-theme="light"] .bg-white:not([data-card-surface="dark"]):not([data-card-surface="dark"] *) :is(.text-black, .text-zinc-600, .text-zinc-500, span, div, svg) {
+      color: #FFFFFF !important;
+    }
+    html[data-theme="light"] .bg-white:not([data-card-surface="dark"]):not([data-card-surface="dark"] *) :is(.text-zinc-600, .text-black\/65, .text-black\/70, .text-black\/80) {
+      color: rgba(255, 255, 255, 0.76) !important;
+    }
+
+    /* Crisp Hairline Borders & Dividers */
+    html[data-theme="light"] :is(
+      .border-white\/\[0\.05\],
+      .border-white\/\[0\.06\],
+      .border-white\/\[0\.07\],
+      .border-white\/\[0\.08\],
+      .border-white\/\[0\.09\],
+      .border-white\/\[0\.1\],
+      .border-white\/\[0\.10\],
+      .border-white\/\[0\.11\],
+      .border-white\/10
+    ):not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      border-color: rgba(15, 23, 42, 0.08) !important;
+    }
+    html[data-theme="light"] :is(
+      .border-white\/\[0\.12\],
+      .border-white\/15,
+      .border-white\/20,
+      .border-white\/25,
+      .border-white\/30,
+      .border-white\/40
+    ):not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      border-color: rgba(15, 23, 42, 0.16) !important;
+    }
+    html[data-theme="light"] .border-white:not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      border-color: #111827 !important;
+    }
+    html[data-theme="light"] :is(.divide-white\/\[0\.06\], .divide-white\/\[0\.08\]) > :not([hidden]) ~ :not([hidden]) {
+      border-color: rgba(15, 23, 42, 0.08) !important;
+    }
+
+    /* Typography Hierarchy (Deep Charcoal Ink -> Slate) */
+    html[data-theme="light"] .text-white:not([data-card-surface="dark"]):not([data-card-surface="dark"] *):not(.bg-rose-500):not(.bg-emerald-500) {
+      color: #111827 !important;
+    }
+    html[data-theme="light"] .text-zinc-100:not([data-card-surface="dark"]):not([data-card-surface="dark"] *) { color: #1E293B !important; }
+    html[data-theme="light"] .text-zinc-200:not([data-card-surface="dark"]):not([data-card-surface="dark"] *) { color: #334155 !important; }
+    html[data-theme="light"] .text-zinc-300:not([data-card-surface="dark"]):not([data-card-surface="dark"] *) { color: #475569 !important; }
+    html[data-theme="light"] .text-zinc-400:not([data-card-surface="dark"]):not([data-card-surface="dark"] *) { color: #64748B !important; }
+    html[data-theme="light"] .text-zinc-500:not([data-card-surface="dark"]):not([data-card-surface="dark"] *) { color: #64748B !important; }
+    html[data-theme="light"] .text-zinc-600:not([data-card-surface="dark"]):not([data-card-surface="dark"] *) { color: #94A3B8 !important; }
+
+    /* High-Contrast Semantic Accent Text in Light Mode */
+    html[data-theme="light"] :is(.text-emerald-400, .text-emerald-300, .text-emerald-200, .text-emerald-200\/70, .text-emerald-200\/85, .text-emerald-300\/80, .text-emerald-300\/90):not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      color: #059669 !important;
+    }
+    html[data-theme="light"] :is(.text-rose-400, .text-rose-300, .text-rose-200, .text-rose-200\/80, .text-rose-200\/90, .text-rose-100):not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      color: #DC2626 !important;
+    }
+    html[data-theme="light"] :is(.text-amber-400, .text-amber-400\/80, .text-amber-300, .text-amber-300\/80, .text-amber-300\/85, .text-amber-300\/90, .text-amber-200, .text-amber-200\/90, .text-amber-100\/70):not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      color: #B45309 !important;
+    }
+    html[data-theme="light"] :is(.text-sky-400, .text-sky-300, .text-sky-200, .text-sky-200\/80, .text-sky-200\/90, .text-sky-100):not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      color: #0284C7 !important;
+    }
+    html[data-theme="light"] :is(.text-violet-300, .text-violet-200, .text-violet-100, .text-violet-200\/75, .text-violet-200\/80):not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      color: #6D28D9 !important;
+    }
+
+    /* Crisp Solid Accent CTA Buttons in Light Mode */
+    html[data-theme="light"] .bg-emerald-400:not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      background-color: #059669 !important;
+      color: #FFFFFF !important;
+    }
+    html[data-theme="light"] .bg-emerald-400:not([data-card-surface="dark"]):not([data-card-surface="dark"] *) :is(.text-black, span, svg) {
+      color: #FFFFFF !important;
+    }
+    html[data-theme="light"] .bg-sky-400:not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      background-color: #0284C7 !important;
+      color: #FFFFFF !important;
+    }
+    html[data-theme="light"] .bg-sky-400:not([data-card-surface="dark"]):not([data-card-surface="dark"] *) :is(.text-black, span, svg) {
+      color: #FFFFFF !important;
+    }
+    html[data-theme="light"] .bg-amber-400:not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      background-color: #F59E0B !important;
+      color: #111827 !important;
+    }
+    html[data-theme="light"] .bg-rose-500:not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      background-color: #DC2626 !important;
+      color: #FFFFFF !important;
+    }
+
+    /* Soft Pastel Tinted Badges & Alert Boxes in Light Mode */
+    html[data-theme="light"] :is(.bg-emerald-500\/10, .bg-emerald-500\/15, .bg-emerald-500\/20):not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      background-color: rgba(5, 150, 105, 0.11) !important;
+    }
+    html[data-theme="light"] :is(.bg-amber-500\/10, .bg-amber-500\/15, .bg-amber-500\/20, .bg-amber-400\/15, .bg-amber-400\/20):not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      background-color: rgba(217, 119, 6, 0.12) !important;
+    }
+    html[data-theme="light"] :is(.bg-rose-500\/10, .bg-rose-500\/15, .bg-rose-500\/20):not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      background-color: rgba(220, 38, 38, 0.10) !important;
+    }
+    html[data-theme="light"] :is(.bg-sky-500\/10, .bg-sky-500\/15, .bg-sky-500\/20, .bg-sky-400\/20):not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      background-color: rgba(2, 132, 199, 0.11) !important;
+    }
+    html[data-theme="light"] :is(.bg-violet-500\/10, .bg-violet-500\/15, .bg-violet-500\/20, .bg-violet-500\/25):not([data-card-surface="dark"]):not([data-card-surface="dark"] *) {
+      background-color: rgba(124, 58, 237, 0.10) !important;
+    }
+
+    /* Input Placeholders & Native Selects in Light Mode */
+    html[data-theme="light"] input::placeholder,
+    html[data-theme="light"] textarea::placeholder {
+      color: #94A3B8 !important;
+    }
+    html[data-theme="light"] select option {
+      background-color: #FFFFFF;
+      color: #111827;
+    }
+
+    /* Soften Metallic Card Shadows in Light Mode */
+    html[data-theme="light"] [data-card-surface="dark"] {
+      box-shadow: 0 10px 26px rgba(15, 23, 42, 0.18), 0 2px 6px rgba(15, 23, 42, 0.08) !important;
+    }
+
+    /* ===================================================================== */
+    /* READABLE FONT SCALE ENGINE (Slightly Larger +1px~1.25px, Zero Breakage) */
+    /* ===================================================================== */
+    html[data-font-scale="large"] .text-\[9\.5px\]  { font-size: 10.5px !important; }
+    html[data-font-scale="large"] .text-\[10px\]    { font-size: 11px !important; }
+    html[data-font-scale="large"] .text-\[10\.5px\] { font-size: 11.5px !important; }
+    html[data-font-scale="large"] .text-\[11px\]    { font-size: 12.25px !important; }
+    html[data-font-scale="large"] .text-\[11\.5px\] { font-size: 12.75px !important; }
+    html[data-font-scale="large"] .text-\[12px\]    { font-size: 13.25px !important; }
+    html[data-font-scale="large"] .text-\[12\.5px\] { font-size: 13.75px !important; }
+    html[data-font-scale="large"] .text-\[13px\]    { font-size: 14.25px !important; }
+    html[data-font-scale="large"] .text-\[13\.5px\] { font-size: 14.75px !important; }
+    html[data-font-scale="large"] .text-\[14px\]    { font-size: 15.25px !important; }
+    html[data-font-scale="large"] .text-\[14\.5px\] { font-size: 15.75px !important; }
+    html[data-font-scale="large"] .text-\[15px\]    { font-size: 16.25px !important; }
+    html[data-font-scale="large"] .text-\[15\.5px\] { font-size: 16.5px !important; }
+    html[data-font-scale="large"] .text-\[16px\]    { font-size: 17px !important; }
+    html[data-font-scale="large"] nav .text-\[10px\] { font-size: 11px !important; }
+  </style>
+</head>
+<body>
+  <div id="root">
+    <div style="height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#64748B;font-size:13px;letter-spacing:0.04em;">
+      <div style="width:28px;height:28px;border:2px solid rgba(100,116,139,0.22);border-top-color:#0F172A;border-radius:50%;animation:spin 0.8s linear infinite;margin-bottom:12px;"></div>
+      <div>正在載入個人財務管理…</div>
+    </div>
+    <style>@keyframes spin { to { transform: rotate(360deg); } }</style>
+  </div>
+
+  <script src="./assets/wealth.js?v=2.2-stage6-r13"></script>
+
+  <script>
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', function() {
+        navigator.serviceWorker.register('./sw.js?v=2.2-stage6-r13').catch(function() {});
+      });
+    }
+  </script>
+</body>
+</html>
