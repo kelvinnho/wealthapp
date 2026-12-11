@@ -2,18 +2,18 @@
 <html lang="zh-Hant" data-theme="light" data-font-scale="large">
 <head>
   <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-6qU+LIyKnV2L3lrfSOo/P5sn9HFDQ2Xe5zEqHnuLtag=' 'sha256-te8y5FXfBSItaDrwB/i4dFyt3U0eFt6U302sUJBBYnI=' 'sha256-vBqU3oHRUUwxQGc9wHUw+KxpeOMIzWd1aCsV+DFfg1M='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; worker-src 'self'; connect-src 'self' https://api.github.com https://gist.githubusercontent.com https://gist.github.com; object-src 'none'; base-uri 'self'; form-action 'none'" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-6qU+LIyKnV2L3lrfSOo/P5sn9HFDQ2Xe5zEqHnuLtag=' 'sha256-te8y5FXfBSItaDrwB/i4dFyt3U0eFt6U302sUJBBYnI=' 'sha256-Qj6rMRA5dsRZR9mhC6U+/DOBt/YHsG4OsJTcazweu6s='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; worker-src 'self'; connect-src 'self' https://api.github.com https://gist.githubusercontent.com https://gist.github.com; object-src 'none'; base-uri 'self'; form-action 'none'" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="Wealth" />
   <meta name="theme-color" content="#F2F4F8" />
   <meta name="color-scheme" content="light" />
-  <!-- Wealth PWA Stage 6 r14 -->
+  <!-- Wealth PWA Stage 6 r15 -->
   <title>Wealth · 個人財務管理</title>
-  <link rel="manifest" href="./manifest.json?v=2.2-stage6-r14" />
-  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=2.2-stage6-r14" />
-  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png?v=2.2-stage6-r14" />
+  <link rel="manifest" href="./manifest.json?v=2.2-stage6-r15" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png?v=2.2-stage6-r15" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png?v=2.2-stage6-r15" />
   <script>
     (function initThemeEarly() {
       var mode = 'light';
@@ -125,7 +125,7 @@
       });
     })();
   </script>
-  <link rel="stylesheet" href="./assets/wealth.css?v=2.2-stage6-r14" />
+  <link rel="stylesheet" href="./assets/wealth.css?v=2.2-stage6-r15" />
   <style>
     :root {
       --app-height: 100dvh;
@@ -478,12 +478,12 @@
     <style>@keyframes spin { to { transform: rotate(360deg); } }</style>
   </div>
 
-  <script src="./assets/wealth.js?v=2.2-stage6-r14"></script>
+  <script src="./assets/wealth.js?v=2.2-stage6-r15"></script>
 
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', function() {
-        navigator.serviceWorker.register('./sw.js?v=2.2-stage6-r14').catch(function() {});
+        navigator.serviceWorker.register('./sw.js?v=2.2-stage6-r15').catch(function() {});
       });
     }
   </script>

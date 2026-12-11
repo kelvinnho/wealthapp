@@ -121,6 +121,7 @@
 
     const [categoryId, setCategoryId] = useState('');
     const [subCategoryId, setSubCategoryId] = useState('');
+    const manualExpenseCategory = useRef(null);
     const [title, setTitle] = useState('');
     const [fromKey, setFromKey] = useState('');
     const [toKey, setToKey] = useState('');
@@ -153,6 +154,15 @@
     const [quickSubName, setQuickSubName] = useState('');
     const [quickSubPool, setQuickSubPool] = useState('');
 
+    function applyCategoryChoice(choice, linkPool) {
+      setCategoryId(choice.categoryId);
+      setSubCategoryId(choice.subCategoryId);
+      if (linkPool) {
+        setPoolId(Store.resolveEffectivePoolId(choice.categoryId, choice.subCategoryId, state));
+        setPoolAutoLinked(true);
+      }
+    }
+
     useEffect(() => {
       return () => {
         if (pullCloseTimerRef.current) clearTimeout(pullCloseTimerRef.current);
@@ -173,6 +183,7 @@
       }
       setPanel('KEYPAD');
       setManualSettled(false);
+      manualExpenseCategory.current = null;
 
       if (editingTx) {
         const nextType = editingTx.type === 'LOAN_SETTLEMENT' ? 'INCOME' : editingTx.type;
@@ -231,17 +242,12 @@
         setTxType(nextType);
         setExpr('0');
         setTitle('');
-        const cats = state.categories.filter((c) => c.type === (nextType === 'INCOME' ? 'INCOME' : 'EXPENSE'));
-        const firstCat = cats[0] || null;
-        const firstSub = firstCat && Array.isArray(firstCat.subcategories) && firstCat.subcategories[0] ? firstCat.subcategories[0] : null;
-        setCategoryId(firstCat ? firstCat.id : '');
-        setSubCategoryId(firstSub ? firstSub.id : '');
-
-        const effPool = firstCat
-          ? Store.resolveEffectivePoolId(firstCat.id, firstSub ? firstSub.id : null, state)
-          : ((state.pools[0] && state.pools[0].id) || 'pool_liquid');
-        setPoolId(effPool);
-        setPoolAutoLinked(true);
+        const todayD = Store.todayISO();
+        const currentTime = Store.nowTimeHM();
+        const firstCat = state.categories.find(c => c.type === (nextType === 'INCOME' ? 'INCOME' : 'EXPENSE'));
+        const choice = nextType === 'EXPENSE' ? Store.suggestExpenseCategory(todayD, currentTime, state)
+          : {categoryId: firstCat?.id || '', subCategoryId: firstCat?.subcategories?.[0]?.id || ''};
+        applyCategoryChoice(choice, true);
 
         const allowCard = nextType === 'EXPENSE' || nextType === 'RECEIVABLE';
         const prefKey = Store.getDefaultExpenseSourceKey(state);
@@ -260,9 +266,8 @@
         const altBank = bankSources.find((b) => b.key !== initialFrom);
         setToKey(altBank ? altBank.key : initialFrom);
 
-        const todayD = Store.todayISO();
         setDate(todayD);
-        setTime(Store.nowTimeHM());
+        setTime(currentTime);
         if (initialFrom.startsWith('CARD::') && fromObj) {
           const cardObj = state.cards.find((c) => c.id === fromObj.accountId);
           setBillingBucket(Store.getAutoCardBillingBucket(cardObj, todayD));
@@ -486,6 +491,8 @@
         setFromKey(safeFrom);
         setToKey(safeTo);
         if (panel === 'CATEGORY' || panel === 'POOL' || panel === 'BILLING') setPanel('KEYPAD');
+      } else if (nextType === 'EXPENSE' && !editingTx) {
+        applyCategoryChoice(manualExpenseCategory.current || Store.suggestExpenseCategory(date, time, state), true);
       } else {
         const cats = state.categories.filter((c) => c.type === (nextType === 'INCOME' ? 'INCOME' : 'EXPENSE'));
         const nextCat = cats.find((c) => c.id === categoryId) || cats[0] || null;
@@ -505,9 +512,18 @@
     };
     handleTypeSwitchRef.current = handleTypeSwitch;
 
+    const updateDraftDateTime = (nextDate, nextTime) => {
+      setDate(nextDate);
+      setTime(nextTime);
+      if (!editingTx && txType === 'EXPENSE' && !manualExpenseCategory.current) {
+        applyCategoryChoice(Store.suggestExpenseCategory(nextDate, nextTime, state), poolAutoLinked);
+      }
+    };
+
     const handleSelectCategory = (cat) => {
       setCategoryId(cat.id);
       const firstSub = (cat.subcategories || [])[0] || null;
+      if (txType === 'EXPENSE') manualExpenseCategory.current = {categoryId: cat.id, subCategoryId: firstSub?.id || ''};
       setSubCategoryId(firstSub ? firstSub.id : '');
       if (showPoolForType) {
         const effPool = Store.resolveEffectivePoolId(cat.id, firstSub ? firstSub.id : null, state);
@@ -517,6 +533,7 @@
     };
 
     const handleSelectSubcategory = (sub) => {
+      if (txType === 'EXPENSE') manualExpenseCategory.current = {categoryId: selectedCat.id, subCategoryId: sub.id};
       setSubCategoryId(sub.id);
       if (showPoolForType) {
         const effPool = Store.resolveEffectivePoolId(selectedCat ? selectedCat.id : categoryId, sub.id, state);
@@ -1665,7 +1682,7 @@
                       key={q.label}
                       type="button"
                       onClick={() => {
-                        setDate(q.iso);
+                        updateDraftDateTime(q.iso, time);
                         if (isCardSelected) setBillingAuto(true);
                       }}
                       className={`py-2.5 rounded-xl text-[13.5px] font-semibold border transition ${
@@ -1689,7 +1706,7 @@
                         value={date}
                         onChange={(e) => {
                           if (e.target.value) {
-                            setDate(e.target.value);
+                            updateDraftDateTime(e.target.value, time);
                             if (isCardSelected) setBillingAuto(true);
                           }
                         }}
@@ -1709,7 +1726,7 @@
                         type="time"
                         value={time}
                         onChange={(e) => {
-                          if (e.target.value) setTime(e.target.value);
+                          if (e.target.value) updateDraftDateTime(date, e.target.value);
                         }}
                         aria-label="選擇時間"
                         className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
@@ -1793,6 +1810,7 @@
                   defaultPoolId: showPoolForType ? (quickSubPool || null) : null
                 });
                 if (created) {
+                  if (txType === 'EXPENSE') manualExpenseCategory.current = {categoryId: selectedCat.id, subCategoryId: created.id};
                   setSubCategoryId(created.id);
                   if (showPoolForType) {
                     const eff = Store.resolveEffectivePoolId(selectedCat.id, created.id, Store.getState());

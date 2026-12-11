@@ -23,6 +23,31 @@ const balance = (s,a) => s.getState().accounts.find(x=>x.id===a.id).balances[0].
 const init = s => s.completeOnboarding('MOP',false);
 const expense = (s,a,amount,title) => s.addTransaction({type:'EXPENSE',accountId:a.id,balanceId:a.balances[0].id,amount,currency:a.balances[0].currency,title});
 
+test('expense defaults use recurring local times across midnight, then the most recent eligible expense', async () => {
+  const {store} = await app();
+  init(store);
+  const state = store.getState();
+  const food = {categoryId:'cat_food', subCategoryId:'sub_food_6'};
+  const transit = {categoryId:'cat_transport', subCategoryId:'sub_tr_3'};
+  const row = (date, time, selection, extra = {}) => ({type:'EXPENSE', date, time, ...selection, ...extra});
+  const rows = [
+    row('2026-12-10','23:50',food), row('2026-12-09','00:20',food),
+    row('2026-12-11','21:00',transit), row('2026-12-11','00:18',transit), row('2026-12-11','00:19',transit),
+    row('2026-12-12','00:25',transit), row('2026-12-12','00:03',transit,{type:'INCOME'}),
+    row('2026-12-12','00:08',transit,{subCategoryId:'deleted'}),
+    row('2026-12-12','00:09',transit,{categoryId:'deleted'}),
+    row('2026-12-12','00:10',transit,{note:'週期預約支出',budgetScope:'BOTH'})
+  ];
+  const suggest = (time, transactions) => ({...store.suggestExpenseCategory('2026-12-12',time,{...state,transactions})});
+  assert.deepEqual(suggest('00:19',rows),food);
+  assert.deepEqual(suggest('12:00',rows),transit);
+  assert.deepEqual(suggest('00:19',rows.slice(2)),transit);
+  assert.deepEqual(suggest('00:19',[row('2026-12-01','',transit)]),transit);
+  assert.deepEqual(suggest('00:19',[row('2026-01-01','00:15',food),row('2026-01-03','23:55',food),row('2026-12-11','21:00',transit)]),transit);
+  assert.deepEqual(suggest('00:19',[]),{categoryId:'cat_food',subCategoryId:'sub_food_1'});
+  assert.equal(store.resolveEffectivePoolId(food.categoryId,food.subCategoryId,state),'pool_household');
+});
+
 test('foreign-currency settlements, wallet funding and precision preserve net worth', async () => {
   const {store:s}=await app(); init(s);
   const bank=account(s,'Bank','MOP',2000), wallet=account(s,'Wallet','USD',0,'EWALLET');

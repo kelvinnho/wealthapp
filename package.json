@@ -1,6 +1,6 @@
 {
   "name": "wealth-ledger-pwa",
-  "version": "2.2.14",
+  "version": "2.2.15",
   "private": true,
   "scripts": {
     "build": "node scripts/build.cjs",
