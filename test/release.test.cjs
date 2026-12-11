@@ -20,9 +20,9 @@ test('release uses local scripts and styles, and authorizes each inline script b
 
 test('failed offline install rejects; activation only removes caches owned by this app',async()=>{
   const handlers={},deleted=[];const root='https://fixture.example/wealth/';
-  const current='wealth-pwa-%2Fwealth%2F:v2.2-stage6-r13';
-  const previous='wealth-pwa-%2Fwealth%2F:v2.2-stage6-r12';
-  const names=[current,previous,'other-app','wealth-pwa-%2Fother%2F:v2.2-stage6-r13','wealth-pwa-v2.2-stage6-r12'];
+  const current='wealth-pwa-%2Fwealth%2F:v2.2-stage6-r14';
+  const previous='wealth-pwa-%2Fwealth%2F:v2.2-stage6-r13';
+  const names=[current,previous,'other-app','wealth-pwa-%2Fother%2F:v2.2-stage6-r14','wealth-pwa-v2.2-stage6-r13'];
   const cache={
     async addAll(requests){
       assert.ok(requests.some(r=>r.url.includes('/assets/wealth.js')));
@@ -36,5 +36,5 @@ test('failed offline install rejects; activation only removes caches owned by th
   vm.runInNewContext(fs.readFileSync('sw.js','utf8'),scope);
   let work;const event={waitUntil:fn=>work=fn};handlers.install(event);await assert.rejects(work,/outage/);
   assert.deepEqual(deleted,[]);handlers.activate(event);await work;
-  assert.deepEqual(deleted,[previous,'wealth-pwa-v2.2-stage6-r12']);
+  assert.deepEqual(deleted,[previous,'wealth-pwa-v2.2-stage6-r13']);
 });

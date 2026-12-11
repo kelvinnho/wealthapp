@@ -909,6 +909,7 @@
     const [tokenInput, setTokenInput] = useState('');
     const [gistIdInput, setGistIdInput] = useState('');
     const [passInput, setPassInput] = useState('');
+    const [rememberInput, setRememberInput] = useState(false);
     const [showSecrets, setShowSecrets] = useState(false);
 
     const [conflictManifest, setConflictManifest] = useState(null);
@@ -922,16 +923,18 @@
     }, []);
 
     useEffect(() => {
-      if (!open) return;
+      if (!open || cloudStatus.restoring) return;
       const curCfg = Cloud.getConfig();
       setTokenInput(curCfg.token || '');
       setGistIdInput(curCfg.gistId || '');
       setPassInput(curCfg.passphrase || '');
+      setRememberInput(Cloud.getStatus().remembered);
+      setShowSecrets(false);
       setConflictManifest(null);
       setOpError('');
       setRevOpen(false);
       setTab(Cloud.getStatus().configured ? 'SYNC' : 'CONFIG');
-    }, [open]);
+    }, [open, cloudStatus.restoring]);
 
     const storageStats = useMemo(() => Store.getStorageStats(), [state, open]);
 
@@ -945,7 +948,8 @@
         const res = await Cloud.testAndConnect({
           token: tokenInput,
           gistId: gistIdInput,
-          passphrase: passInput
+          passphrase: passInput,
+          rememberDevice: rememberInput
         });
         setGistIdInput(res.gistId || '');
         if (res.mode === 'NEEDS_RECOVERY') {
@@ -1074,7 +1078,7 @@
                 <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/[0.06]">
                   <span className="text-zinc-400">雲端連線帳號</span>
                   <span className="font-semibold text-white">
-                    {cloudStatus.configured ? `@${cloudStatus.username || 'GitHub'}` : '尚未連線'}
+                    {cloudStatus.configured ? `@${cloudStatus.username || 'GitHub'}` : (cloudStatus.locked ? '已綁定，待解鎖' : '尚未連線')}
                   </span>
                 </div>
                 {cloudStatus.configured && (
@@ -1140,14 +1144,14 @@
 
               {!cloudStatus.configured ? (
                 <div className="p-5 rounded-2xl bg-white/[0.04] border border-dashed border-white/15 text-center space-y-3">
-                  <div className="text-[13px] text-zinc-300">尚未連結 GitHub Private Gist 雲端備份</div>
+                  <div className="text-[13px] text-zinc-300">{cloudStatus.locked ? '已綁定，待解鎖' : '尚未連結 GitHub Gist 雲端備份'}</div>
                   <div className="flex gap-2 justify-center">
                     <button
                       type="button"
                       onClick={() => setTab('CONFIG')}
                       className="px-4 py-2 rounded-xl bg-white text-black text-[13px] font-bold"
                     >
-                      前往設定連線
+                      {cloudStatus.locked ? '解鎖同步' : '前往設定連線'}
                     </button>
                     <button
                       type="button"
@@ -1274,7 +1278,8 @@
               <div className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-400/25 text-[11.5px] text-emerald-200 leading-relaxed flex items-start gap-2">
                 <Icon name="shield" size={16} className="shrink-0 mt-0.5 text-emerald-300" />
                 <span>
-                  Token 與密碼僅供本次開啟 App 使用。首次建立會立即上傳已加密帳本。有連結的人可讀取 Gist 的加密檔案。舊版曾上傳的明文仍可能保存在 GitHub 歷史版本。
+                  {cloudStatus.locked && <strong>已綁定，待解鎖。 </strong>}
+                  首次建立會立即上傳已加密帳本。有連結的人可讀取 Gist 的加密檔案。舊版曾上傳的明文仍可能保存在 GitHub 歷史版本。
                 </span>
               </div>
 
@@ -1323,24 +1328,42 @@
                 />
               </div>
 
+              <label className="flex items-start gap-2.5 text-[13px] text-white">
+                <input type="checkbox" className="mt-1" checked={rememberInput}
+                  disabled={cloudStatus.busy || cloudStatus.restoring}
+                  onChange={e => {
+                    const checked = e.target.checked;
+                    try {
+                      if (!checked && Cloud.getStatus().remembered) Cloud.forgetDevice();
+                      setRememberInput(checked);
+                    } catch (_) { setOpError('無法清除裝置憑證，請重試。'); }
+                  }} />
+                <span>記住此裝置
+                  <small className="block text-zinc-400 mt-1">勾選並確認連線後，下次開啟會自動解鎖及依設定備份。只在自己的手機啟用，能使用此 App 的人也能使用同步憑證。</small>
+                </span>
+              </label>
+
               <button
                 type="button"
-                disabled={cloudStatus.busy}
+                disabled={cloudStatus.busy || cloudStatus.restoring}
                 onClick={handleConnectSave}
                 className="w-full py-3.5 rounded-2xl bg-white text-black text-[14.5px] font-bold active:scale-[0.99] transition disabled:opacity-50"
               >
-                {cloudStatus.busy ? '驗證連線中…' : '連線並設定加密備份'}
+                {cloudStatus.busy ? '驗證連線中…' : (cloudStatus.locked ? '解鎖同步' : '連線並設定加密備份')}
               </button>
 
-              {cloudStatus.configured && (
+              {cloudStatus.gistId && (
                 <button
                   type="button"
+                  disabled={cloudStatus.busy || cloudStatus.restoring}
                   onClick={() => {
                     if (window.confirm('確定斷開此裝置的雲端連線？（不會刪除本機資料或雲端 Gist 備份）')) {
-                      Cloud.disconnect();
+                      try { Cloud.disconnect(); }
+                      catch (_) { setOpError('無法清除裝置連線設定，請重試。'); return; }
                       setTokenInput('');
                       setGistIdInput('');
                       setPassInput('');
+                      setRememberInput(false);
                       showToast('已斷開雲端連線');
                     }
                   }}
@@ -1378,7 +1401,7 @@
               <div className="p-3.5 rounded-2xl bg-black/45 border border-white/[0.08] space-y-1.5">
                 <div className="text-[13.5px] font-bold text-emerald-300">換新手機 / 更新版本防呆機制</div>
                 <p>
-                  • <strong>每日自動上雲</strong>：本次解鎖後可自動備份所有年份。<br />
+                  • <strong>每日自動上雲</strong>：開啟 App 並解鎖後按設定備份。勾選「記住此裝置」可在重開時自動解鎖。<br />
                   • <strong>版本升級防寫壞</strong>：每次上雲均保留 Git 歷史紀錄，可隨時在「同步控制 ➔ 還原舊版本」一鍵回復。<br />
                   • <strong>換機 30 秒還原</strong>：新手機加入主畫面後，在引導頁點「從 GitHub 雲端還原」，貼上 Token 與加密密碼即可自動尋回所有年份帳目。
                 </p>
@@ -1458,7 +1481,7 @@
                 <div className="text-[11px] text-zinc-400 truncate mt-0.5 tabular-nums">
                   {cloudStatus.configured
                     ? `GitHub @${cloudStatus.username || 'Gist'} · ${cloudStatus.syncedToday ? '今日已備份' : (cloudStatus.lastSyncAt ? formatSyncTimestamp(cloudStatus.lastSyncAt) : '待同步')}`
-                    : '點擊設定 GitHub 加密雲端備份（含加密教學）'}
+                    : (cloudStatus.locked ? '輸入原有 Token 與同步密碼即可解鎖' : '點擊設定 GitHub 加密雲端備份（含加密教學）')}
                 </div>
               </div>
             </div>
@@ -1484,7 +1507,7 @@
               </>
             ) : (
               <span className="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 font-semibold">
-                未設定雲端備份
+                {cloudStatus.restoring ? '讀取裝置設定中…' : (cloudStatus.locked ? '已綁定，待解鎖' : '未設定雲端備份')}
               </span>
             )}
           </div>

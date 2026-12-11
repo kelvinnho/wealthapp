@@ -3,6 +3,8 @@
   'use strict';
 
   const CLOUD_CFG_KEY = 'wealth_cloud_cfg_v1';
+  const appPath = (window.location?.pathname || '/').replace(/[^/]*$/, '');
+  const DEVICE_CREDENTIALS = 'wealth_cloud_device_v1:' + appPath;
   const GIST_API_BASE = 'https://api.github.com';
   const MANIFEST_FILE = 'wealth_manifest.json';
   const CORE_FILE = 'wealth_core.json';
@@ -42,6 +44,8 @@
   let changeDebounceTimer = null;
   let toastHandler = null;
   const listeners = new Set();
+  let remembered = false;
+  let restoring = true;
 
   function saveCfg(patch) {
     cfg = Object.assign({}, cfg, patch || {});
@@ -73,6 +77,9 @@
     const today = todayStr();
     return {
       configured: isConfigured(cfg),
+      locked: Boolean(cfg.gistId && !isConfigured(cfg)),
+      remembered,
+      restoring,
       hasToken: Boolean(cfg.token && cfg.token.trim()),
       gistId: cfg.gistId || '',
       username: cfg.username || '',
@@ -116,6 +123,45 @@
       out[i] = binary.charCodeAt(i);
     }
     return out;
+  }
+
+  function forgetDevice() {
+    localStorage.removeItem(DEVICE_CREDENTIALS);
+    remembered = false;
+    emit();
+  }
+
+  async function rememberCredentials() {
+    const key = await window.WealthStore.getDeviceCredentialKey(true);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const {gistId, username, token, passphrase} = cfg;
+    const data = new TextEncoder().encode(JSON.stringify({gistId, username, token, passphrase}));
+    const ciphertext = await crypto.subtle.encrypt({name:'AES-GCM', iv}, key, data);
+    localStorage.setItem(DEVICE_CREDENTIALS, JSON.stringify({iv:bytesToBase64(iv), ct:bytesToBase64(new Uint8Array(ciphertext))}));
+    remembered = true;
+    emit();
+  }
+
+  async function restoreCredentials() {
+    let raw;
+    try {
+      raw = localStorage.getItem(DEVICE_CREDENTIALS);
+      if (!raw || !cfg.gistId || cfg.recoveryOnly) return;
+      const {iv, ct} = JSON.parse(raw);
+      const key = await window.WealthStore.getDeviceCredentialKey();
+      const plain = await crypto.subtle.decrypt({name:'AES-GCM', iv:base64ToBytes(iv)}, key, base64ToBytes(ct));
+      const saved = JSON.parse(new TextDecoder().decode(plain));
+      if (saved.gistId !== cfg.gistId || saved.username !== cfg.username || !saved.token || !saved.passphrase) return;
+      if (localStorage.getItem(DEVICE_CREDENTIALS) !== raw) return;
+      cfg.token = saved.token;
+      cfg.passphrase = saved.passphrase;
+      remembered = true;
+    } catch (_) {
+      cfg.lastError = '未能讀取裝置憑證，請重新解鎖。';
+    } finally {
+      restoring = false;
+      emit();
+    }
   }
 
   async function deriveAesKey(passphrase, saltBytes) {
@@ -254,6 +300,10 @@
     });
 
     if (res.status === 401) {
+      if (tk === cfg.token) {
+        forgetDevice();
+        saveCfg({token:'', passphrase:''});
+      }
       throw new Error('GitHub Token 無效或已過期，請重新檢查權限');
     }
     if (res.status === 403) {
@@ -404,6 +454,7 @@
   }
 
   async function operate(fn) {
+    await ready;
     if (syncBusy) throw new Error('另一項同步正在進行。');
     syncBusy = true;
     emit();
@@ -453,12 +504,18 @@
         await reconstruct(gist, mf, password);
       }
       const same = existing && cfg.gistId === gistId;
+      // Invalidate earlier consent before changing the account, password or token.
+      if (localStorage.getItem(DEVICE_CREDENTIALS)) forgetDevice();
       saveCfg({token, passphrase:password, gistId, username, recoveryOnly:Boolean(recoveryReason), lastError:recoveryReason || null,
         lastVersion: existing ? (same ? cfg.lastVersion : null) : remoteVersion(gist,mf),
         lastSyncAt: existing ? (same ? cfg.lastSyncAt : null) : new Date().toISOString(),
         lastSyncDate: existing ? (same ? cfg.lastSyncDate : null) : todayStr(),
         lastSyncDirection: existing ? (same ? cfg.lastSyncDirection : null) : 'PUSH',
         lastRemoteUpdatedAt: existing ? (same ? cfg.lastRemoteUpdatedAt : null) : mf.updatedAt});
+      if (input.rememberDevice && !recoveryReason) {
+        try { await rememberCredentials(); }
+        catch (_) { throw new Error('已連線，但未能安全保存裝置憑證。本次仍可同步，下次請重新解鎖。'); }
+      }
       return {ok:true, mode:recoveryReason ? 'NEEDS_RECOVERY' : mode, recoveryReason, username, gistId, remoteManifest:{...mf, expectedVersion:remoteVersion(gist,mf)}};
     });
   }
@@ -514,6 +571,7 @@
       inspectGist(gist, username);
       const mf = await readManifest(gist);
       const restored = await reconstruct(gist, mf, password);
+      if (remembered && (cfg.token !== token || cfg.passphrase !== password || cfg.gistId !== gistId || cfg.username !== username)) forgetDevice();
       await store.hydrateFromCloudState(restored, start);
       saveCfg({token,passphrase:password,gistId,username,recoveryOnly:false,lastVersion:opts.sha || remoteVersion(gist,mf),
         lastSyncAt:new Date().toISOString(),lastSyncDate:todayStr(),lastSyncDirection:'PULL',
@@ -535,6 +593,7 @@
   }
 
   function disconnect() {
+    forgetDevice();
     cfg = Object.assign({}, DEFAULT_CFG);
     try {
       localStorage.removeItem(CLOUD_CFG_KEY);
@@ -544,6 +603,8 @@
 
   // ---- Daily & On-Change Auto-Sync Scheduler ----
   async function maybeAutoDailySync() {
+    await ready;
+    await window.WealthStore.ready;
     if (!isConfigured(cfg) || cfg.recoveryOnly || cfg.autoDaily === false || syncBusy) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     const st = window.WealthStore && window.WealthStore.getState();
@@ -599,7 +660,10 @@
     }
   }
 
+  const ready = restoreCredentials();
   window.WealthCloud = {
+    ready,
+    forgetDevice,
     getConfig() {
       return Object.assign({}, cfg);
     },
@@ -612,6 +676,7 @@
     },
     subscribe(fn) {
       listeners.add(fn);
+      fn(getStatus());
       return () => listeners.delete(fn);
     },
     testAndConnect,

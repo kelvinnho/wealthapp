@@ -1,9 +1,9 @@
-// store.js · Stage 6 r13 (IndexedDB + Light/Dark Theme + HK/MO Terminology)
+// store.js · Stage 6 r14 (IndexedDB + Light/Dark Theme + HK/MO Terminology)
 (function () {
   'use strict';
 
   const STORAGE_KEY = 'wealth_pwa_state_v19';
-  const APP_VERSION = 'Stage 6 r13';
+  const APP_VERSION = 'Stage 6 r14';
   const SCHEMA_VERSION = '1.9';
 
   const CURRENCIES = [
@@ -773,6 +773,28 @@
       const request = db.transaction(IDB_STORE).objectStore(IDB_STORE).get(key);
       request.onsuccess = () => resolve(request.result || null);
       request.onerror = () => reject(request.error);
+    });
+  }
+
+  // CryptoKeys can be structured-cloned by IndexedDB; keep this key outside ledger exports.
+  async function getDeviceCredentialKey(create = false) {
+    const db = await openIdb();
+    if (!db) throw new Error('記住此裝置需要 IndexedDB。');
+    const name = 'cloud_device_aes_key_v1';
+    const existing = await readRecord(db, name);
+    if (existing || !create) return existing;
+    const generated = await crypto.subtle.generateKey({name:'AES-GCM', length:256}, false, ['encrypt','decrypt']);
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      const kv = tx.objectStore(IDB_STORE);
+      const lookup = kv.get(name);
+      let key;
+      lookup.onsuccess = () => {
+        key = lookup.result || generated;
+        if (!lookup.result) kv.add(key, name);
+      };
+      tx.oncomplete = () => resolve(key);
+      tx.onabort = () => reject(tx.error || new Error('裝置金鑰儲存失敗。'));
     });
   }
 
@@ -3008,6 +3030,7 @@
     },
 
     ready,
+    getDeviceCredentialKey,
     validateBackup,
     hydrateFromCloudState: replaceLedger,
     async flush() { await ready; await pendingWrite; },

@@ -119,6 +119,66 @@ function github() {
   }
   return {fetch,head:()=>current};
 }
+
+test('remembering this device unlocks after restart and runs the existing daily backup', async () => {
+  const gh = github();
+  const shared = {indexedDB:new IDBFactory(), localStorage:memory(), fetch:gh.fetch};
+  const first = await app(shared);
+  init(first.store);
+  const login = {token:'fixture-device-token', passphrase:'fixture-device-password'};
+  await first.cloud.testAndConnect(login);
+  const locked = await app(shared);
+  await locked.cloud.ready;
+  assert.equal(locked.cloud.getStatus().locked, true);
+  assert.equal(locked.cloud.getStatus().configured, false);
+  await locked.cloud.testAndConnect({...login, gistId:'mock', rememberDevice:true});
+  const envelope = shared.localStorage.getItem('wealth_cloud_device_v1:/');
+  assert.ok(JSON.parse(envelope).ct);
+  const storedKey = await locked.store.getDeviceCredentialKey();
+  assert.equal(storedKey.extractable, false);
+  for (const value of Object.values(login)) {
+    for (const output of [envelope, shared.localStorage.getItem('wealth_cloud_cfg_v1'),
+      locked.store.exportJSON(), JSON.stringify(gh.head())]) assert.equal(output.includes(value), false);
+  }
+  const prefs = JSON.parse(shared.localStorage.getItem('wealth_cloud_cfg_v1'));
+  shared.localStorage.setItem('wealth_cloud_cfg_v1', JSON.stringify({...prefs,lastSyncDate:'2000-01-01'}));
+  const reopened = await app(shared);
+  await reopened.cloud.maybeAutoDailySync();
+  assert.equal(reopened.cloud.getStatus().remembered, true);
+  assert.equal(reopened.cloud.getStatus().syncedToday, true);
+  assert.equal(gh.head().history[0].version, 'revision-2');
+  reopened.cloud.forgetDevice();
+  assert.equal(reopened.cloud.getStatus().configured, true);
+  assert.equal(shared.localStorage.getItem('wealth_cloud_device_v1:/'), null);
+  const forgotten = await app(shared);
+  await forgotten.cloud.ready;
+  assert.equal(forgotten.cloud.getStatus().locked, true);
+  assert.equal(forgotten.cloud.getStatus().gistId, 'mock');
+  await forgotten.cloud.testAndConnect({...login, gistId:'mock', rememberDevice:true});
+  forgotten.cloud.disconnect();
+  const disconnected = await app(shared);
+  await disconnected.cloud.ready;
+  assert.equal(disconnected.cloud.getStatus().configured, false);
+  assert.equal(disconnected.cloud.getStatus().gistId, '');
+  assert.equal(shared.localStorage.getItem('wealth_cloud_device_v1:/'), null);
+});
+
+test('unreadable device credentials stay locked and a failed unlock does not save a password', async () => {
+  const gh = github();
+  const shared = {indexedDB:new IDBFactory(), localStorage:memory(),fetch:gh.fetch};
+  const first = await app(shared);
+  init(first.store);
+  await first.cloud.testAndConnect({token:'fixture-token',passphrase:'fixture-pass',rememberDevice:true});
+  shared.localStorage.setItem('wealth_cloud_device_v1:/', '{"iv":"bad","ct":"bad"}');
+  const fresh = await app(shared);
+  await fresh.cloud.maybeAutoDailySync();
+  assert.equal(fresh.cloud.getStatus().locked, true);
+  assert.equal(fresh.cloud.getStatus().remembered, false);
+  const result = await fresh.cloud.testAndConnect({token:'fixture-token',gistId:'mock',passphrase:'wrong',rememberDevice:true});
+  assert.equal(result.mode, 'NEEDS_RECOVERY');
+  assert.equal(shared.localStorage.getItem('wealth_cloud_device_v1:/'), null);
+  assert.equal(gh.head().history[0].version, 'revision-1');
+});
 test('encrypted backups rekey all years, detect divergence, reject missing shards and public destinations',async()=>{
   const gh=github(), A=await app({fetch:gh.fetch}), B=await app({fetch:gh.fetch});init(A.store);
   for(const year of ['2024','2025']) A.store.addTransaction({date:year+'-01-01',title:'demo',amount:1});
