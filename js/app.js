@@ -684,7 +684,8 @@
     const baseCur = state.meta.baseCurrency || 'MOP';
 
     const [editingId, setEditingId] = useState(null);
-    const [draft, setDraft] = useState({ name: '', color: '#34D399', monthlyLimit: '', settlementKey: '', note: '' });
+    const [draft, setDraft] = useState({ name: '', color: '#34D399', limitPeriod: 'MONTH', monthlyLimit: '', annualLimit: '', settlementKey: '', note: '' });
+    const limitField = draft.limitPeriod === 'YEAR' ? 'annualLimit' : 'monthlyLimit';
 
     const bankBalances = useMemo(() => {
       const list = [];
@@ -706,6 +707,8 @@
       setDraft({
         name: '',
         color: Store.POOL_COLORS[state.pools.length % Store.POOL_COLORS.length],
+        limitPeriod: 'MONTH',
+        annualLimit: '',
         monthlyLimit: '',
         settlementKey: '',
         note: ''
@@ -717,6 +720,8 @@
       setDraft({
         name: p.name,
         color: p.color || '#34D399',
+        limitPeriod: p.limitPeriod || 'MONTH',
+        annualLimit: p.annualLimit > 0 ? String(p.annualLimit) : '',
         monthlyLimit: p.monthlyLimit != null && Number(p.monthlyLimit) > 0 ? String(p.monthlyLimit) : '',
         settlementKey: p.settlementAccountId ? `${p.settlementAccountId}::${p.settlementBalanceId || ''}` : '',
         note: p.note || ''
@@ -728,12 +733,12 @@
         showToast('請輸入用途名稱');
         return;
       }
-      const rawLim = String(draft.monthlyLimit != null ? draft.monthlyLimit : '').trim();
+      const rawLim = draft[limitField].trim();
       let parsedLim = null;
       if (rawLim !== '') {
         const n = Number(rawLim);
         if (!Number.isFinite(n) || n < 0) {
-          showToast('每月理想限值須為 0 或正數');
+          showToast('理想限值須為 0 或正數');
           return;
         }
         parsedLim = n > 0 ? Store.round2(n) : null;
@@ -742,7 +747,8 @@
       const payload = {
         name: draft.name.trim(),
         color: draft.color,
-        monthlyLimit: parsedLim,
+        limitPeriod: draft.limitPeriod,
+        [limitField]: parsedLim,
         note: draft.note.trim(),
         settlementAccountId: accId || null,
         settlementBalanceId: balId || null
@@ -772,7 +778,7 @@
       <BottomSheet
         open={open}
         title="資金池與找數戶口管理"
-        subtitle="設定每月理想限值及預設找數銀行戶口"
+        subtitle="設定各用途的限額週期、金額及找數戶口"
         onClose={() => { setEditingId(null); onClose(); }}
         footer={footerContent}
       >
@@ -780,7 +786,8 @@
           <div className="space-y-2.5">
             {state.pools.map((p) => {
               const settleLabel = Store.getPoolSettlementLabel(p.id, state);
-              const hasLimit = Number(p.monthlyLimit || 0) > 0;
+              const annual = p.limitPeriod === 'YEAR';
+              const limit = annual ? p.annualLimit : p.monthlyLimit;
               return (
                 <div key={p.id} className="p-3.5 rounded-2xl bg-black/45 border border-white/[0.08] flex items-center justify-between gap-3">
                   <div className="min-w-0">
@@ -790,9 +797,9 @@
                     </div>
                     <div className="text-[11.5px] text-zinc-400 mt-1 flex items-center flex-wrap gap-x-2 gap-y-0.5 tabular-nums">
                       <span>
-                        每月限值：
-                        <span className={hasLimit ? 'text-sky-300 font-semibold' : 'text-zinc-500'}>
-                          {hasLimit ? Store.formatMoney(p.monthlyLimit, baseCur) : '不設限'}
+                        {annual ? '年度限額 ' : '每月限額 '}
+                        <span className={limit > 0 ? 'text-sky-300 font-semibold' : 'text-zinc-500'}>
+                          {limit > 0 ? Store.formatMoney(limit, baseCur) : '不設限'}
                         </span>
                       </span>
                       <span className="text-zinc-600">·</span>
@@ -803,7 +810,7 @@
                     {p.note && <div className="text-[11px] text-zinc-500 mt-0.5 truncate">{p.note}</div>}
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
-                    <button type="button" onClick={() => startEdit(p)} className="p-2 rounded-xl bg-white/[0.06] text-zinc-200">
+                    <button type="button" aria-label={`編輯${p.name}`} onClick={() => startEdit(p)} className="p-2 rounded-xl bg-white/[0.06] text-zinc-200">
                       <Icon name="edit" size={15} />
                     </button>
                     {state.pools.length > 1 && (
@@ -838,19 +845,29 @@
               />
             </div>
             <div>
-              <label className="text-[12px] text-zinc-400 block mb-1.5">每月理想限值（{baseCur}）</label>
+              <label htmlFor="pool-limit-period" className="text-[12px] text-zinc-400 block mb-1.5">限額週期</label>
+              <select id="pool-limit-period" value={draft.limitPeriod}
+                onChange={e => setDraft({ ...draft, limitPeriod: e.target.value })}
+                className="w-full px-3.5 py-2.5 rounded-xl bg-black/60 border border-white/[0.12] text-[14px] text-white">
+                <option value="MONTH">每月限額</option>
+                <option value="YEAR">只設年度限額</option>
+              </select>
+            </div>
+            <div>
+              <label htmlFor="pool-limit-amount" className="text-[12px] text-zinc-400 block mb-1.5">{draft.limitPeriod === 'YEAR' ? '全年' : '每月'}理想限值（{baseCur}）</label>
               <input
+                id="pool-limit-amount"
                 type="number"
                 inputMode="decimal"
                 min="0"
                 step="any"
                 placeholder="留空或填 0 表示不設限"
-                value={draft.monthlyLimit}
-                onChange={(e) => setDraft((p) => Object.assign({}, p, { monthlyLimit: e.target.value }))}
+                value={draft[limitField]}
+                onChange={(e) => setDraft({ ...draft, [limitField]: e.target.value })}
                 className="w-full px-3.5 py-2.5 rounded-xl bg-black/60 border border-white/[0.12] text-[14px] text-white tabular-nums outline-none"
               />
               <p className="text-[11px] text-zinc-500 mt-1">
-                用於「報表 → 收支 → 用途」對比開支進度與超支預警，留空或填 0 代表不設上限。
+                {draft.limitPeriod === 'YEAR' ? '全年共用這筆限額，只在年度報表計算剩餘及超支。' : '年度報表會以每月限額乘以 12 計算全年目標。'}
               </p>
             </div>
             <div>
@@ -1572,7 +1589,7 @@
             <div>
               <div className="text-[14px] font-medium text-white">資金池管理與找數戶口</div>
               <div className="text-[11px] text-zinc-500">
-                管理 {state.pools.length} 個資金池的每月限值及找數戶口
+                管理 {state.pools.length} 個資金池的月度或年度限額及找數戶口
               </div>
             </div>
             <Icon name="chevronRight" size={16} className="text-zinc-500 shrink-0" />

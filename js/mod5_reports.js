@@ -912,11 +912,14 @@
       const topExpCat = Array.from(expCatTotals.values()).sort((a, b) => b.amount - a.amount)[0] || null;
       if (topExpCat) topExpCat.pct = exp > 0 ? Math.round((topExpCat.amount / exp) * 100) : 0;
 
-      // Ensure all budgeted pools (monthlyLimit > 0) also appear in poolSpending even with 0 expenses in period
+      // Show unused targets only in a period in which their limit applies.
       const poolOrderIndex = new Map();
       (state.pools || []).forEach((pObj, idx) => {
         poolOrderIndex.set(pObj.id, idx);
-        if (Number(pObj.monthlyLimit || 0) > 0 && !poolMap.has(pObj.id)) {
+        const budgeted = pObj.limitPeriod === 'YEAR'
+          ? cfGranularity === 'YEAR' && pObj.annualLimit > 0
+          : pObj.monthlyLimit > 0;
+        if (budgeted && !poolMap.has(pObj.id)) {
           poolMap.set(pObj.id, {
             id: pObj.id,
             name: pObj.name,
@@ -927,14 +930,6 @@
           });
         }
       });
-
-      const calcEffectiveLimit = (rawMonthly) => {
-        const lim = Number(rawMonthly || 0);
-        if (!Number.isFinite(lim) || lim <= 0) return 0;
-        if (cfGranularity === 'YEAR') return Store.round2(lim * 12);
-        if (cfGranularity === 'CUSTOM') return Math.round(lim * (cfWindow.days / 30));
-        return Store.round2(lim);
-      };
 
       const poolTotalSpent = Store.round2(Array.from(poolMap.values()).reduce((s, p) => s + p.amount, 0));
       const poolShareDenom = poolTotalSpent > 0 ? poolTotalSpent : exp;
@@ -949,8 +944,7 @@
         })
         .map((p) => {
           const pMeta = poolLookup(p.id);
-          const monthlyLimit = pMeta && Number(pMeta.monthlyLimit || 0) > 0 ? Number(pMeta.monthlyLimit) : null;
-          const effectiveLimit = calcEffectiveLimit(monthlyLimit);
+          const effectiveLimit = Store.getPoolLimitForPeriod(pMeta, cfGranularity, cfWindow.days);
           const hasLimit = effectiveLimit > 0;
           const pct = poolShareDenom > 0 ? Math.round((p.amount / poolShareDenom) * 100) : 0;
           const usagePct = hasLimit ? (p.amount / effectiveLimit) * 100 : 0;
@@ -966,7 +960,7 @@
 
           return Object.assign({}, p, {
             pct,
-            monthlyLimit,
+            annualOnly: pMeta?.limitPeriod === 'YEAR' && pMeta.annualLimit > 0,
             effectiveLimit,
             hasLimit,
             usagePct,
@@ -2255,9 +2249,9 @@
                     <span className="text-[13.5px] font-semibold text-white">各用途開支分佈</span>
                     <span className="text-[11px] text-zinc-400 tabular-nums whitespace-nowrap">
                       {cfGranularity === 'YEAR'
-                        ? '年度限值（×12）'
+                        ? '年度限額對比'
                         : cfGranularity === 'CUSTOM'
-                        ? `區間限值（${cfWindow.days}天折算）`
+                        ? `自訂區間 · ${cfWindow.days} 天`
                         : '月度限值對比'}
                     </span>
                   </div>
@@ -2286,6 +2280,7 @@
                                   <Icon name="chevronRight" size={14} className="text-zinc-500" />
                                 </span>
                               </div>
+                              {p.annualOnly && <div className="text-[11px] text-zinc-400">只設年度限額</div>}
                               <div className="h-1.5 rounded-full bg-white/[0.07] overflow-hidden">
                                 <div className="h-full rounded-full" style={{ width: `${Math.max(p.amount > 0 ? 2 : 0, p.pct)}%`, background: p.color }} />
                               </div>

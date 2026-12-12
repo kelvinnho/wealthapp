@@ -1,10 +1,10 @@
 const CACHE_PREFIX = 'wealth-pwa-' + encodeURIComponent(new URL(self.registration.scope).pathname) + ':';
-const CACHE_NAME = CACHE_PREFIX + 'v2.2-stage6-r15';
+const CACHE_NAME = CACHE_PREFIX + 'v2.2-stage6-r16';
 const CORE_ASSETS = [
-  './', './index.html', './assets/wealth.js?v=2.2-stage6-r15',
-  './assets/wealth.css?v=2.2-stage6-r15', './manifest.json?v=2.2-stage6-r15',
-  './icon-192.png?v=2.2-stage6-r15', './icon-512.png?v=2.2-stage6-r15',
-  './apple-touch-icon.png?v=2.2-stage6-r15'
+  './', './index.html', './assets/wealth.js?v=2.2-stage6-r16',
+  './assets/wealth.css?v=2.2-stage6-r16', './manifest.json?v=2.2-stage6-r16',
+  './icon-192.png?v=2.2-stage6-r16', './icon-512.png?v=2.2-stage6-r16',
+  './apple-touch-icon.png?v=2.2-stage6-r16'
 ];
 const urls = new Set(CORE_ASSETS.map(asset => new URL(asset, self.registration.scope).href));
 self.addEventListener('install', event => {

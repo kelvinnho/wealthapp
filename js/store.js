@@ -1,9 +1,9 @@
-// store.js · Stage 6 r15 (IndexedDB + Light/Dark Theme + HK/MO Terminology)
+// store.js · Stage 6 r16 (IndexedDB + Light/Dark Theme + HK/MO Terminology)
 (function () {
   'use strict';
 
   const STORAGE_KEY = 'wealth_pwa_state_v19';
-  const APP_VERSION = 'Stage 6 r15';
+  const APP_VERSION = 'Stage 6 r16';
   const SCHEMA_VERSION = '1.9';
 
   const CURRENCIES = [
@@ -458,6 +458,20 @@
     return st;
   }
 
+  function normalizePoolLimit(value) {
+    const amount = round2(Number(value));
+    return Number.isFinite(amount) && amount > 0 ? amount : null;
+  }
+
+  function getPoolLimitForPeriod(pool, period, days) {
+    if (!pool) return 0;
+    if (pool.limitPeriod === 'YEAR') return period === 'YEAR' ? (pool.annualLimit || 0) : 0;
+    const monthly = pool.monthlyLimit || 0;
+    if (period === 'YEAR') return round2(monthly * 12);
+    if (period === 'CUSTOM') return Math.round(monthly * (days / 30));
+    return monthly;
+  }
+
   function migrateState(raw) {
     if (!raw || typeof raw !== 'object') return createInitialUnboardedState();
     const base = (raw.meta && raw.meta.baseCurrency) || 'MOP';
@@ -465,21 +479,19 @@
       ? raw.pools
       : JSON.parse(JSON.stringify(DEFAULT_POOLS));
 
-    const normalizeMonthlyLimit = (val) => {
-      if (val === '' || val === null || val === undefined) return null;
-      const num = round2(Number(val));
-      return Number.isFinite(num) && num > 0 ? num : null;
-    };
-
     const migratedPools = rawPools.map((p) => {
       const hasLimitField = p && Object.prototype.hasOwnProperty.call(p, 'monthlyLimit') && p.monthlyLimit !== undefined;
       const resolvedLimit = hasLimitField
-        ? normalizeMonthlyLimit(p.monthlyLimit)
+        ? normalizePoolLimit(p.monthlyLimit)
         : (p && Object.prototype.hasOwnProperty.call(DEFAULT_POOL_LIMITS, p.id) ? DEFAULT_POOL_LIMITS[p.id] : null);
       return Object.assign(
         { settlementAccountId: null, settlementBalanceId: null, note: '' },
         p,
-        { monthlyLimit: resolvedLimit }
+        {
+          limitPeriod: p?.limitPeriod === 'YEAR' ? 'YEAR' : 'MONTH',
+          monthlyLimit: p?.limitPeriod === 'YEAR' ? null : resolvedLimit,
+          annualLimit: p?.limitPeriod === 'YEAR' ? normalizePoolLimit(p.annualLimit) : null
+        }
       );
     });
 
@@ -3029,6 +3041,7 @@
     getDailySavingsInterest,
     formatMoney,
     resolveEffectivePoolId,
+    getPoolLimitForPeriod,
     suggestExpenseCategory,
     getPoolSettlementLabel,
     getAccountOverflowInfo,
@@ -3881,16 +3894,17 @@
       return updated;
     },
 
-    // ---- Pools Management (Cross-Account Settlement Attribution & Monthly Budget Limits) ----
+    // ---- Pools Management (Settlement Accounts and Budget Limits) ----
     addPool(payload) {
       const draft = cloneState();
-      const rawLim = payload.monthlyLimit;
-      const limNum = rawLim === '' || rawLim === null || rawLim === undefined ? null : round2(Number(rawLim));
+      const annual = payload.limitPeriod === 'YEAR';
       const pool = {
         id: uid('pool'),
         name: (payload.name || '新用途分類').trim(),
         color: payload.color || POOL_COLORS[draft.pools.length % POOL_COLORS.length],
-        monthlyLimit: Number.isFinite(limNum) && limNum > 0 ? limNum : null,
+        limitPeriod: annual ? 'YEAR' : 'MONTH',
+        monthlyLimit: annual ? null : normalizePoolLimit(payload.monthlyLimit),
+        annualLimit: annual ? normalizePoolLimit(payload.annualLimit) : null,
         settlementAccountId: payload.settlementAccountId || null,
         settlementBalanceId: payload.settlementBalanceId || null,
         note: (payload.note || '').trim()
@@ -3908,11 +3922,11 @@
       if (patch.name != null) p.name = patch.name.trim() || p.name;
       if (patch.color != null) p.color = patch.color;
       if (patch.note != null) p.note = patch.note.trim();
-      if ('monthlyLimit' in patch) {
-        const rawLim = patch.monthlyLimit;
-        const limNum = rawLim === '' || rawLim === null || rawLim === undefined ? null : round2(Number(rawLim));
-        p.monthlyLimit = Number.isFinite(limNum) && limNum > 0 ? limNum : null;
-      }
+      if ('limitPeriod' in patch) p.limitPeriod = patch.limitPeriod === 'YEAR' ? 'YEAR' : 'MONTH';
+      if ('monthlyLimit' in patch) p.monthlyLimit = normalizePoolLimit(patch.monthlyLimit);
+      if ('annualLimit' in patch) p.annualLimit = normalizePoolLimit(patch.annualLimit);
+      if (p.limitPeriod === 'YEAR') p.monthlyLimit = null;
+      else p.annualLimit = null;
       if ('settlementAccountId' in patch) p.settlementAccountId = patch.settlementAccountId || null;
       if ('settlementBalanceId' in patch) p.settlementBalanceId = patch.settlementBalanceId || null;
       state = draft;

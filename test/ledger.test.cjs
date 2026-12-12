@@ -48,6 +48,37 @@ test('expense defaults use recurring local times across midnight, then the most 
   assert.equal(store.resolveEffectivePoolId(food.categoryId,food.subCategoryId,state),'pool_household');
 });
 
+test('annual pool limits round-trip and apply only to annual reports; old monthly limits keep their meaning', async () => {
+  const {store} = await app();
+  init(store);
+  const pool = store.addPool({name:'Example annual goal',limitPeriod:'YEAR',annualLimit:12000.56});
+  const limit = store.getPoolLimitForPeriod;
+  assert.equal(limit(pool,'MONTH'),0);
+  assert.equal(limit(pool,'CUSTOM',365),0);
+  assert.equal(limit(pool,'YEAR'),12000.56);
+  const backup = JSON.parse(store.exportJSON());
+  const legacy = backup.pools.find(p => p.id === 'pool_liquid');
+  delete legacy.limitPeriod;
+  delete legacy.annualLimit;
+  legacy.monthlyLimit = 300;
+  await store.importJSON(JSON.stringify(backup));
+  const current = id => store.getState().pools.find(p => p.id === id);
+  assert.equal(limit(current(pool.id),'YEAR'),12000.56);
+  assert.equal(limit(current(legacy.id),'MONTH'),300);
+  assert.equal(limit(current(legacy.id),'CUSTOM',15),150);
+  assert.equal(limit(current(legacy.id),'YEAR'),3600);
+  store.updatePool(legacy.id,{limitPeriod:'YEAR',annualLimit:5000});
+  store.updatePool(legacy.id,{name:'Renamed'});
+  assert.equal(current(legacy.id).monthlyLimit,null);
+  assert.equal(limit(current(legacy.id),'YEAR'),5000);
+  store.updatePool(legacy.id,{annualLimit:0});
+  assert.equal(limit(current(legacy.id),'YEAR'),0);
+  store.updatePool(legacy.id,{limitPeriod:'MONTH',monthlyLimit:250});
+  assert.equal(current(legacy.id).annualLimit,null);
+  assert.equal(limit(current(legacy.id),'YEAR'),3000);
+  await store.flush();
+});
+
 test('foreign-currency settlements, wallet funding and precision preserve net worth', async () => {
   const {store:s}=await app(); init(s);
   const bank=account(s,'Bank','MOP',2000), wallet=account(s,'Wallet','USD',0,'EWALLET');
