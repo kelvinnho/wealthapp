@@ -45,7 +45,7 @@
     );
   }
 
-  function CreditCardsView({ state, showToast, onFocusChange, resetSignal }) {
+  function CreditCardsView({ state, showToast, onEditTx, onFocusChange, resetSignal }) {
     const { Icon, BottomSheet, NumericInput, SegmentedControl, useConfirm, useHorizontalSwipe } = window.WealthUI;
     const { confirmDeductions } = useConfirm();
     const Store = window.WealthStore;
@@ -226,22 +226,31 @@
       return Store.getCardSettlementPlan(focusedCard.id, bucketFilter, state);
     }, [focusedCard, bucketFilter, state]);
 
+    const focusedCycle = focusedCard ? Store.getCreditCardCycle(focusedCard, bucketFilter) : null;
+    const payPeriod = bucketFilter === 'ALL' ? '全部帳期' : focusedCycle?.label;
+    const [allHistory, setAllHistory] = useState(false);
+    const [historyLimit, setHistoryLimit] = useState(30);
+    useEffect(() => {
+      setAllHistory(false);
+      setHistoryLimit(30);
+    }, [focusedCardId, bucketFilter]);
+
     const cardTransactions = useMemo(() => {
       if (!focusedCard) return [];
-      return (state.transactions || [])
-        .filter((tx) => {
-          const isCharge = tx.accountKind === 'CARD' && tx.accountId === focusedCard.id;
-          const isPayment = tx.toAccountKind === 'CARD' && tx.toAccountId === focusedCard.id;
-          const isReimb = tx.type === 'TRANSFER' && tx.cardReimbursement && tx.cardReimbursement.cardId === focusedCard.id;
-          if (!isCharge && !isPayment && !isReimb) return false;
-          if (isCharge && bucketFilter !== 'ALL') {
-            const b = tx.billingBucket || 'UNBILLED';
-            if (b !== bucketFilter) return false;
-          }
-          return true;
-        })
-        .slice(0, 30);
-    }, [focusedCard, state.transactions, bucketFilter]);
+      return state.transactions.filter(tx => {
+        const charge = tx.accountKind === 'CARD' && tx.accountId === focusedCard.id;
+        if (!allHistory && bucketFilter !== 'ALL') {
+          return charge && tx.billingBucket === bucketFilter &&
+            tx.billingStatement?.slice(0, 7) === focusedCycle.end.slice(0, 7);
+        }
+        return charge || (tx.toAccountKind === 'CARD' && tx.toAccountId === focusedCard.id)
+          || tx.cardReimbursement?.cardId === focusedCard.id;
+      }).sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.time || '').localeCompare(a.time || ''));
+    }, [focusedCard, state.transactions, bucketFilter, allHistory, focusedCycle?.end]);
+
+    const reviewCount = useMemo(() => focusedCard
+      ? state.transactions.filter(tx => tx.accountKind === 'CARD' && tx.accountId === focusedCard.id && tx.billingReview).length
+      : 0, [focusedCard, state.transactions]);
 
     const getThemeObj = (id) => Store.CARD_THEMES.find((t) => t.id === id) || Store.CARD_THEMES[1];
     const getPoolObj = (pid) => (pid ? state.pools.find((p) => p.id === pid) : null);
@@ -472,14 +481,14 @@
 
     const openPayBillSheet = (preferredMode) => {
       if (!focusedCard || !focusedPlan) return;
-      const totalDue = Store.round2((focusedCard.billed || 0) + (focusedCard.unbilled || 0));
+      if (focusedPlan.targetTotal <= 0) return;
       if (bankOptions.length === 0) {
         showToast('請先於「銀包」建立扣款銀行帳戶');
         return;
       }
 
       const mainKey = focusedPlan.mainBank ? focusedPlan.mainBank.key : defaultBankKey;
-      const targetAmt = focusedPlan.targetTotal > 0 ? focusedPlan.targetTotal : totalDue;
+      const targetAmt = focusedPlan.targetTotal;
       setDirectPayKey(mainKey);
       setDirectPayAmount(targetAmt);
       setDirectPayTarget(bucketFilter === 'UNBILLED' ? 'UNBILLED_FIRST' : 'BILLED_FIRST');
@@ -496,6 +505,12 @@
 
     const handleConfirmPayment = async () => {
       if (!focusedCard || !focusedPlan) return;
+      if (Number(directPayAmount) > focusedTotal) {
+        showToast('找數金額超過此卡總欠款');
+        return;
+      }
+      if (Number(directPayAmount) > focusedPlan.targetTotal &&
+          !window.confirm(`金額超過所選帳期，餘額將用於另一帳期。確定找數？`)) return;
       if (payMode === 'DIRECT') {
         if (!directPayKey) {
           showToast('請選擇扣款銀行戶口');
@@ -592,7 +607,6 @@
       }
     };
 
-    const focusedCycle = focusedCard ? Store.getCreditCardCycle(focusedCard, bucketFilter) : null;
     const focusedTotal = focusedCard ? Store.round2((focusedCard.billed || 0) + (focusedCard.unbilled || 0)) : 0;
     const focusedRatio = focusedCard && focusedCard.creditLimit > 0
       ? Math.min(100, Math.round((focusedTotal / focusedCard.creditLimit) * 100))
@@ -647,7 +661,7 @@
                               )}
                             </div>
                             <div className="text-[11px] text-white/75 truncate mt-0.5 tabular-nums">
-                              {plan.mainBank ? plan.mainBank.shortName : '未設主戶'} · {cardBucket === 'BILLED' ? `本期 ${cycle.shortDueLabel} 到期 (${cycle.countdownText})` : `下期 ${cycle.shortDueLabel} 到期`}
+                              {plan.mainBank ? plan.mainBank.shortName : '未設主戶'} · {cycle.monthLabel} · {cycle.shortDueLabel} 到期
                             </div>
                           </div>
                         </div>
@@ -662,7 +676,7 @@
                                 待轉 {Store.formatMoney(plan.totalInboundRemaining, card.currency)}
                               </span>
                             ) : (card.billed || 0) > 0 ? (
-                              <span className="text-amber-300 font-medium">本期 {Store.formatMoney(card.billed, card.currency)}</span>
+                              <span className="text-amber-300 font-medium">{cycle.billed.monthLabel} {Store.formatMoney(card.billed, card.currency)}</span>
                             ) : (
                               <span className="text-sky-200/80">未出帳 {ratio}%</span>
                             )}
@@ -678,7 +692,7 @@
                           <div className="flex items-center justify-between text-[11px] text-white/70 tabular-nums">
                             <span>
                               {(card.billed || 0) > 0
-                                ? `本期 ${Store.formatMoney(card.billed, card.currency)} · 下期 ${Store.formatMoney(card.unbilled || 0, card.currency)}`
+                                ? `${cycle.billed.monthLabel} ${Store.formatMoney(card.billed, card.currency)} · ${cycle.unbilled.monthLabel} ${Store.formatMoney(card.unbilled || 0, card.currency)}`
                                 : `額度 ${Store.formatMoney(card.creditLimit, card.currency)} (${ratio}%)`}
                             </span>
                             <span>展開 ›</span>
@@ -709,7 +723,7 @@
                         ? 'bg-amber-400 text-black'
                         : 'bg-emerald-400 text-black'
                     }`}>
-                      {overviewBucket === 'BILLED' ? '本期歸墊' : '待繳歸墊'}
+                      {overviewBucket === 'BILLED' ? '已出帳歸墊' : '待繳歸墊'}
                     </span>
                     <span className="text-[13.5px] font-semibold text-white truncate tabular-nums">
                       {overviewTransferPlan.pendingRouteCount > 0
@@ -781,9 +795,9 @@
               const unbilledInfo = focusedCycle.unbilled;
 
               const heroLabel = isBilledView
-                ? `本期應繳 · ${billedInfo.monthLabel} (${focusedCard.currency})`
+                ? '已出帳待繳（含以往欠款）'
                 : isUnbilledView
-                ? `下期累積 · ${unbilledInfo.monthLabel} (${focusedCard.currency})`
+                ? `未出帳累積 (${focusedCard.currency})`
                 : `總累積待繳 (${focusedCard.currency})`;
 
               const heroAmount = isBilledView
@@ -793,9 +807,9 @@
                 : focusedTotal;
 
               const periodHeadline = isBilledView
-                ? `本期 ${billedInfo.monthLabel} · ${billedInfo.periodLabel}`
+                ? `${billedInfo.label} · ${billedInfo.periodLabel}`
                 : isUnbilledView
-                ? `下期 ${unbilledInfo.monthLabel} · ${unbilledInfo.periodLabel}`
+                ? `${unbilledInfo.label} · ${unbilledInfo.periodLabel}`
                 : `${billedInfo.monthLabel}＋${unbilledInfo.monthLabel}`;
 
               const badgeToneClass = activeInfo.isOverdue
@@ -809,8 +823,8 @@
                 : isUnbilledView
                 ? `${unbilledInfo.countdownText} (${unbilledInfo.dueLabel})`
                 : (focusedCard.billed > 0
-                    ? `本期 ${billedInfo.dueLabel} 到期`
-                    : `下期 ${unbilledInfo.dueLabel} 到期`);
+                    ? `${billedInfo.monthLabel} ${billedInfo.dueLabel} 到期`
+                    : `${unbilledInfo.monthLabel} ${unbilledInfo.dueLabel} 到期`);
 
               return (
                 <div
@@ -890,11 +904,11 @@
                           : 'bg-black/30 border-white/10 active:bg-black/45'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-1 text-[10.5px]">
+                      <div className="flex flex-wrap items-center justify-between gap-x-1 text-[10.5px]">
                         <span className={isBilledView ? 'text-amber-200 font-semibold' : 'text-white/70'}>
-                          本期 · {billedInfo.monthLabel}
+                          {billedInfo.monthLabel} · 已出帳
                         </span>
-                        <span className="text-white/60 tabular-nums shrink-0">{billedInfo.shortDueLabel}止</span>
+                        <span className="text-white/60 tabular-nums shrink-0">{billedInfo.shortDueLabel} 到期</span>
                       </div>
                       <div className="text-[15.5px] font-bold text-amber-300 tabular-nums mt-1">
                         {Store.formatMoney(focusedCard.billed || 0, focusedCard.currency)}
@@ -910,11 +924,11 @@
                           : 'bg-black/30 border-white/10 active:bg-black/45'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-1 text-[10.5px]">
+                      <div className="flex flex-wrap items-center justify-between gap-x-1 text-[10.5px]">
                         <span className={isUnbilledView ? 'text-sky-200 font-semibold' : 'text-white/70'}>
-                          下期 · {unbilledInfo.monthLabel}
+                          {unbilledInfo.monthLabel} · 未出帳
                         </span>
-                        <span className="text-white/60 tabular-nums shrink-0">{unbilledInfo.shortDueLabel}止</span>
+                        <span className="text-white/60 tabular-nums shrink-0">{unbilledInfo.shortDueLabel} 到期</span>
                       </div>
                       <div className="text-[15.5px] font-bold text-sky-300 tabular-nums mt-1">
                         {Store.formatMoney(focusedCard.unbilled || 0, focusedCard.currency)}
@@ -938,28 +952,12 @@
                     <button
                       type="button"
                       onClick={() => openPayBillSheet('MAIN_FLOW')}
-                      disabled={focusedTotal <= 0}
+                      disabled={focusedPlan.targetTotal <= 0}
                       className="flex-1 py-2.5 rounded-xl bg-white text-black text-[13.5px] font-bold active:scale-[0.98] transition disabled:opacity-40"
                     >
                       找數還款
                     </button>
-                    {(focusedCard.unbilled || 0) > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (window.confirm(`確定將「${focusedCard.name}」的未出帳金額 ${Store.formatMoney(focusedCard.unbilled, focusedCard.currency)} 結轉為本期已出帳？`)) {
-                            const moved = Store.closeCardStatement(focusedCard.id);
-                            if (moved > 0) {
-                              setBucketFilter('BILLED');
-                              showToast(`已結單出帳 ${Store.formatMoney(moved, focusedCard.currency)}`);
-                            }
-                          }
-                        }}
-                        className="px-3.5 py-2.5 rounded-xl bg-black/35 border border-white/20 text-white text-[12.5px] font-semibold active:bg-black/50 whitespace-nowrap"
-                      >
-                        截單出帳
-                      </button>
-                    )}
+                    <span className="text-[11px] text-white/70">{unbilledInfo.stmtDateLabel} · 自動出帳</span>
                   </div>
                 </div>
               );
@@ -1032,49 +1030,50 @@
 
                 <div className="grid grid-cols-2 gap-2.5">
                   <div>
-                    <label className="text-[11px] text-zinc-400 block mb-1">每月截數日 (1–28)</label>
+                    <label className="text-[11px] text-zinc-400 block mb-1">每月截數日 (1–31)</label>
                     <select
                       value={editDraft.statementDay}
                       onChange={(e) => setEditDraft((p) => Object.assign({}, p, { statementDay: Number(e.target.value) }))}
                       className="w-full px-3 py-2.5 rounded-xl bg-black/60 border border-white/[0.12] text-[13.5px] text-white outline-none"
                     >
-                      {Array.from({ length: 28 }, (_, i) => i + 1).map((d) => (
+                      {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
                         <option key={d} value={d}>每月 {d} 日截數</option>
                       ))}
                     </select>
                   </div>
                   <div>
-                    <label className="text-[11px] text-zinc-400 block mb-1">每月還款到期日 (1–28)</label>
+                    <label className="text-[11px] text-zinc-400 block mb-1">每月還款到期日 (1–31)</label>
                     <select
                       value={editDraft.dueDay}
                       onChange={(e) => setEditDraft((p) => Object.assign({}, p, { dueDay: Number(e.target.value) }))}
                       className="w-full px-3 py-2.5 rounded-xl bg-black/60 border border-white/[0.12] text-[13.5px] text-white outline-none"
                     >
-                      {Array.from({ length: 28 }, (_, i) => i + 1).map((d) => (
+                      {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
                         <option key={d} value={d}>每月 {d} 日到期</option>
                       ))}
                     </select>
                   </div>
                 </div>
 
+                <p className="text-[11.5px] text-zinc-400">當月沒有該日會用月底。到期日取截數後首個符合設定的日期。</p>
                 <div className="grid grid-cols-2 gap-2.5">
                   <div>
-                    <label className="text-[11px] text-amber-300 block mb-1">修改本期帳單</label>
+                    <label className="text-[11px] text-amber-300 block mb-1">修改已出帳欠款</label>
                     <NumericInput
                       size="sm"
                       value={editDraft.billed}
                       currency={editDraft.currency}
-                      label="修改本期帳單金額"
+                      label="修改已出帳欠款金額"
                       onChange={(val) => setEditDraft((p) => Object.assign({}, p, { billed: val }))}
                     />
                   </div>
                   <div>
-                    <label className="text-[11px] text-sky-300 block mb-1">修改下期簽帳</label>
+                    <label className="text-[11px] text-sky-300 block mb-1">修改未出帳簽帳</label>
                     <NumericInput
                       size="sm"
                       value={editDraft.unbilled}
                       currency={editDraft.currency}
-                      label="修改下期簽帳金額"
+                      label="修改未出帳簽帳金額"
                       onChange={(val) => setEditDraft((p) => Object.assign({}, p, { unbilled: val }))}
                     />
                   </div>
@@ -1154,6 +1153,13 @@
                     { value: 'HISTORY', label: `簽帳紀錄 (${cardTransactions.length})` }
                   ]}
                 />
+
+                {reviewCount > 0 && (
+                  <button type="button" className="w-full rounded-xl bg-amber-400/10 px-3 py-2 text-left text-[12px] text-amber-300"
+                    onClick={() => { setCardDetailTab('HISTORY'); setAllHistory(true); }}>
+                    {reviewCount} 筆簽帳的帳期與日期推算不同，請對照月結單核對 ›
+                  </button>
+                )}
 
                 {cardDetailTab === 'SETTLE' && (focusedPlan.targetTotal <= 0 ? (
                   <div className="py-5 text-center text-[13px] text-zinc-500">
@@ -1303,7 +1309,14 @@
                 {cardDetailTab === 'HISTORY' && (
                 <div className="rounded-2xl bg-[#111116] border border-white/[0.08] overflow-hidden">
                   <div className="px-3.5 py-2.5 border-b border-white/[0.06] flex items-center justify-between">
-                    <span className="text-[12.5px] font-semibold text-zinc-300">近期紀錄</span>
+                    {bucketFilter === 'ALL' ? (
+                      <span className="text-[12px] font-semibold text-zinc-300">全部紀錄</span>
+                    ) : (
+                      <button type="button" className="text-[12px] font-semibold text-emerald-400"
+                        onClick={() => { setAllHistory(!allHistory); setHistoryLimit(30); }}>
+                        {allHistory ? '全部紀錄 · 返回所選帳單' : `${focusedCycle.label} · 查看全部`}
+                      </button>
+                    )}
                     <span className="text-[11px] text-zinc-500 tabular-nums">{cardTransactions.length} 筆</span>
                   </div>
                   {cardTransactions.length === 0 ? (
@@ -1312,13 +1325,18 @@
                     </div>
                   ) : (
                     <div className="divide-y divide-white/[0.06]">
-                      {cardTransactions.map((tx) => {
+                      {cardTransactions.slice(0, historyLimit).map((tx) => {
                         const isPayment = tx.toAccountKind === 'CARD' && tx.toAccountId === focusedCard.id;
                         const isReimb = Boolean(tx.cardReimbursement && tx.cardReimbursement.cardId === focusedCard.id);
                         const isRefund = !isPayment && !isReimb && tx.type === 'INCOME';
                         const pool = !isPayment && !isReimb ? getPoolObj(tx.poolId) : null;
+                        const editable = !isPayment && !isReimb && !tx.pairedTxId && !tx.fpdaRedeem &&
+                          (tx.type === 'EXPENSE' || tx.type === 'RECEIVABLE');
+                        const Row = editable ? 'button' : 'div';
                         return (
-                          <div key={tx.id} className="px-3.5 py-2.5 flex items-center justify-between gap-2.5">
+                          <Row key={tx.id} type={editable ? 'button' : undefined}
+                            onClick={editable ? () => onEditTx(tx) : undefined}
+                            className="w-full text-left px-3.5 py-2.5 flex items-center justify-between gap-2.5">
                             <div className="min-w-0">
                               <div className="flex items-center gap-1.5">
                                 <span className="text-[13px] font-semibold text-white truncate">{tx.title}</span>
@@ -1330,7 +1348,7 @@
                                   <span className={`px-1.5 py-0.5 rounded text-[9.5px] font-semibold shrink-0 ${
                                     tx.billingBucket === 'BILLED' ? 'bg-amber-500/15 text-amber-300' : 'bg-sky-500/15 text-sky-300'
                                   }`}>
-                                    {tx.billingBucket === 'BILLED' ? '本期' : '下期'}
+                                    {Store.cardStatementLabel(tx)}
                                   </span>
                                 )}
                               </div>
@@ -1344,18 +1362,23 @@
                                 )}
                               </div>
                             </div>
-                            <div className={`text-[13px] font-semibold tabular-nums whitespace-nowrap shrink-0 ${
+                            <div className={`text-right text-[13px] font-semibold tabular-nums whitespace-nowrap shrink-0 ${
                               isReimb ? 'text-amber-300' : (isPayment || isRefund ? 'text-emerald-400' : 'text-white')
                             }`}>
                               {isReimb
                                 ? Store.formatMoney(tx.cardReimbursement.amountInCardCur || tx.settledAmount, focusedCard.currency)
                                 : isPayment || isRefund
                                 ? Store.formatMoney(tx.settledAmount != null ? tx.settledAmount : tx.amount, focusedCard.currency, { showPlus: true })
-                                : Store.formatMoney(-(tx.settledAmount != null ? tx.settledAmount : tx.amount), focusedCard.currency)}
+                                : Store.formatMoney(-(tx.cashPaidSettled ?? tx.settledAmount ?? tx.amount), focusedCard.currency)}
+                              {editable && <span className="block text-[11px] text-emerald-400">{tx.billingReview ? '核對帳期' : '編輯'} ›</span>}
                             </div>
-                          </div>
+                          </Row>
                         );
                       })}
+                      {historyLimit < cardTransactions.length && (
+                        <button type="button" onClick={() => setHistoryLimit(n => n + 30)}
+                          className="w-full py-3 text-[12px] text-emerald-400">顯示更多紀錄</button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1479,7 +1502,7 @@
                   onChange={(e) => setNewCard((p) => Object.assign({}, p, { statementDay: Number(e.target.value) }))}
                   className="w-full px-3 py-2.5 rounded-xl bg-black/60 border border-white/[0.12] text-[14px] text-white outline-none"
                 >
-                  {Array.from({ length: 28 }, (_, i) => i + 1).map((d) => (
+                  {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
                     <option key={d} value={d}>每月 {d} 日截數</option>
                   ))}
                 </select>
@@ -1491,31 +1514,32 @@
                   onChange={(e) => setNewCard((p) => Object.assign({}, p, { dueDay: Number(e.target.value) }))}
                   className="w-full px-3 py-2.5 rounded-xl bg-black/60 border border-white/[0.12] text-[14px] text-white outline-none"
                 >
-                  {Array.from({ length: 28 }, (_, i) => i + 1).map((d) => (
+                  {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
                     <option key={d} value={d}>每月 {d} 日到期</option>
                   ))}
                 </select>
               </div>
             </div>
 
+            <p className="text-[11.5px] text-zinc-400">當月沒有該日會用月底。到期日取截數後首個符合設定的日期。</p>
             <div className="grid grid-cols-2 gap-2.5">
               <div>
-                <label className="text-[12px] text-amber-300 block mb-1">初始本期已出帳</label>
+                <label className="text-[12px] text-amber-300 block mb-1">初始已出帳欠款</label>
                 <NumericInput
                   size="sm"
                   value={newCard.billed}
                   currency={newCard.currency}
-                  label="初始本期已出帳"
+                  label="初始已出帳欠款"
                   onChange={(val) => setNewCard((p) => Object.assign({}, p, { billed: val }))}
                 />
               </div>
               <div>
-                <label className="text-[12px] text-sky-300 block mb-1">初始未出帳下期</label>
+                <label className="text-[12px] text-sky-300 block mb-1">初始未出帳簽帳</label>
                 <NumericInput
                   size="sm"
                   value={newCard.unbilled}
                   currency={newCard.currency}
-                  label="初始未出帳下期"
+                  label="初始未出帳簽帳"
                   onChange={(val) => setNewCard((p) => Object.assign({}, p, { unbilled: val }))}
                 />
               </div>
@@ -1561,8 +1585,9 @@
         {/* Sheet 2: Smart Card Bill Payment (Main-Account Flow with Reimbursements OR Direct Override) */}
         <BottomSheet
           open={payOpen && Boolean(focusedCard && focusedPlan)}
-          title={focusedCard ? `找數還款 · ${focusedCard.name}` : '找數還款'}
-          subtitle={focusedPlan && focusedPlan.mainBank ? `主找數戶口：${focusedPlan.mainBank.label}` : ''}
+          title={focusedCard ? `找數還款 · ${payPeriod}` : '找數還款'}
+          subtitle={focusedCard && (bucketFilter === 'ALL' ? `${focusedCard.name} · 先還已出帳欠款`
+            : `${focusedCard.name} · ${focusedCycle.periodLabel} · ${focusedCycle.shortDueLabel} 到期`)}
           onClose={() => setPayOpen(false)}
           footer={
             <button
@@ -1656,20 +1681,20 @@
                       className="!text-emerald-400"
                     />
                     <div className="grid grid-cols-2 gap-2">
-                      {(focusedCard.billed || 0) > 0 && (
+                      {bucketFilter !== 'ALL' && focusedPlan.targetTotal < focusedTotal && (
                         <button
                           type="button"
-                          onClick={() => setDirectPayAmount(focusedCard.billed)}
+                          onClick={() => setDirectPayAmount(focusedPlan.targetTotal)}
                           className="py-2.5 px-3 rounded-xl bg-amber-500/15 border border-amber-400/30 text-[12.5px] font-semibold text-amber-300 tabular-nums"
                         >
-                          清本期 {Store.formatMoney(focusedCard.billed, focusedCard.currency)}
+                          清{bucketFilter === 'BILLED' ? '已出帳' : '未出帳'} {Store.formatMoney(focusedPlan.targetTotal, focusedCard.currency)}
                         </button>
                       )}
                       <button
                         type="button"
                         onClick={() => setDirectPayAmount(focusedTotal)}
                         className={`py-2.5 px-3 rounded-xl bg-white/[0.08] border border-white/15 text-[12.5px] font-semibold text-white tabular-nums ${
-                          (focusedCard.billed || 0) > 0 ? '' : 'col-span-2'
+                          focusedPlan.targetTotal < focusedTotal ? '' : 'col-span-2'
                         }`}
                       >
                         清全部 {Store.formatMoney(focusedTotal, focusedCard.currency)}
@@ -1734,8 +1759,8 @@
               value={globalSettleBucket}
               onChange={setGlobalSettleBucket}
               options={[
-                { value: 'BILLED', label: '本期已出帳' },
-                { value: 'UNBILLED', label: '未出帳下期' },
+                { value: 'BILLED', label: '已出帳' },
+                { value: 'UNBILLED', label: '未出帳' },
                 { value: 'ALL', label: '全部待繳' }
               ]}
             />

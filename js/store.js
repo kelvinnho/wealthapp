@@ -1,9 +1,9 @@
-// store.js · Stage 6 r16 (IndexedDB + Light/Dark Theme + HK/MO Terminology)
+// store.js · Stage 6 r17 (IndexedDB + Light/Dark Theme + HK/MO Terminology)
 (function () {
   'use strict';
 
   const STORAGE_KEY = 'wealth_pwa_state_v19';
-  const APP_VERSION = 'Stage 6 r16';
+  const APP_VERSION = 'Stage 6 r17';
   const SCHEMA_VERSION = '1.9';
 
   const CURRENCIES = [
@@ -962,6 +962,7 @@
       applyThemeToDOM(state.meta.theme);
       applyFontScaleToDOM(state.meta.fontScale);
       setSaveStatus('saved');
+      syncCardCycles();
       emit({ source: 'IDB_READY' });
     } catch (error) {
       setSaveStatus('error', '讀取本機帳本失敗，請重新載入：' + error.message);
@@ -1005,6 +1006,7 @@
 
   async function replaceLedger(raw, expected = state) {
     const next = migrateState(validateBackup(raw));
+    refreshCardCycles(next);
     await ready;
     await pendingWrite;
     if (replacing || state !== expected) throw new Error('帳本已變更，請重新確認還原。');
@@ -1096,13 +1098,13 @@
     } else if (tx.type === 'LOAN_SETTLEMENT') {
       if (tx.settlementDirection === 'IN') {
         if (tx.accountKind === 'CARD') {
-          adjustAccountOrCard(draft, 'CARD', tx.accountId, null, -sign * settled);
+          adjustAccountOrCard(draft, 'CARD', tx.accountId, null, -sign * settled, tx.billingBucket);
         } else {
           adjustAccountOrCard(draft, 'ACCOUNT', tx.accountId, tx.balanceId, sign * settled);
         }
       } else {
         if (tx.accountKind === 'CARD') {
-          adjustAccountOrCard(draft, 'CARD', tx.accountId, null, sign * settled);
+          adjustAccountOrCard(draft, 'CARD', tx.accountId, null, sign * settled, tx.billingBucket);
         } else {
           adjustAccountOrCard(draft, 'ACCOUNT', tx.accountId, tx.balanceId, -sign * settled);
         }
@@ -1353,96 +1355,147 @@
     };
   }
 
-  function getCreditCardCycle(card, bucket) {
-    const now = new Date();
-    const y = now.getFullYear();
-    const m = now.getMonth();
-    const todayD = now.getDate();
-    const todayMid = new Date(y, m, todayD);
-    const stmtDay = Math.min(28, Math.max(1, Number((card && card.statementDay) || 15)));
-    const dueDay = Math.min(28, Math.max(1, Number((card && card.dueDay) || 5)));
-    const hasBilledDebt = Boolean(card && Number(card.billed || 0) > 0);
-
-    // 1. 本期已出帳 (BILLED): Most recently closed statement cycle
-    const billedEnd = todayD >= stmtDay
-      ? new Date(y, m, stmtDay)
-      : new Date(y, m - 1, stmtDay);
-    const billedStart = new Date(billedEnd.getFullYear(), billedEnd.getMonth() - 1, stmtDay + 1);
-    let billedDue = new Date(billedEnd.getFullYear(), billedEnd.getMonth(), dueDay);
-    if (billedDue.getTime() <= billedEnd.getTime()) {
-      billedDue = new Date(billedEnd.getFullYear(), billedEnd.getMonth() + 1, dueDay);
-    }
-
-    // 2. 未出帳下期 (UNBILLED): Currently accumulating cycle (closing next statementDay)
-    const unbilledStart = new Date(billedEnd.getFullYear(), billedEnd.getMonth(), billedEnd.getDate() + 1);
-    const unbilledEnd = new Date(billedEnd.getFullYear(), billedEnd.getMonth() + 1, stmtDay);
-    let unbilledDue = new Date(unbilledEnd.getFullYear(), unbilledEnd.getMonth(), dueDay);
-    if (unbilledDue.getTime() <= unbilledEnd.getTime()) {
-      unbilledDue = new Date(unbilledEnd.getFullYear(), unbilledEnd.getMonth() + 1, dueDay);
-    }
-
-    const fmtSlash = (d) => `${d.getMonth() + 1}/${d.getDate()}`;
-    const fmtZh = (d) => `${d.getMonth() + 1}月${d.getDate()}日`;
-
-    const buildCycleInfo = (startD, endD, dueD, kind) => {
-      const diffDays = Math.round((dueD.getTime() - todayMid.getTime()) / 86400000);
-      const isOverdue = kind === 'BILLED' && diffDays < 0 && hasBilledDebt;
-      const isUrgent = kind === 'BILLED' && diffDays >= 0 && diffDays <= 5 && hasBilledDebt;
-      let countdownText;
-      if (diffDays < 0) {
-        countdownText = hasBilledDebt && kind === 'BILLED'
-          ? `已逾期 ${Math.abs(diffDays)} 天`
-          : `已過到期日`;
-      } else if (diffDays === 0) {
-        countdownText = '今日到期';
-      } else {
-        countdownText = `${diffDays} 天後到期`;
-      }
-      return {
-        kind,
-        monthNum: endD.getMonth() + 1,
-        monthLabel: `${endD.getMonth() + 1}月帳單`,
-        periodLabel: `${fmtSlash(startD)} – ${fmtSlash(endD)}`,
-        stmtDateLabel: `${fmtSlash(endD)} 截數`,
-        dueLabel: fmtZh(dueD),
-        shortDueLabel: fmtSlash(dueD),
-        daysToDue: diffDays,
-        countdownText,
-        isOverdue,
-        isUrgent
-      };
-    };
-
-    const billed = buildCycleInfo(billedStart, billedEnd, billedDue, 'BILLED');
-    const unbilled = buildCycleInfo(unbilledStart, unbilledEnd, unbilledDue, 'UNBILLED');
-
-    let active;
-    if (bucket === 'BILLED') {
-      active = billed;
-    } else if (bucket === 'UNBILLED') {
-      active = unbilled;
-    } else {
-      active = hasBilledDebt ? billed : unbilled;
-    }
-
-    return Object.assign({}, active, {
-      billed,
-      unbilled,
-      active
-    });
+  function cardDay(value, fallback) {
+    return Math.min(31, Math.max(1, Math.trunc(Number(value)) || fallback));
   }
 
-  function getAutoCardBillingBucket(card, txDateISO) {
-    const stmtDay = Math.min(28, Math.max(1, Number((card && card.statementDay) || 15)));
-    const now = new Date();
-    const todayD = now.getDate();
-    const lastStmtDate = todayD >= stmtDay
-      ? new Date(now.getFullYear(), now.getMonth(), stmtDay)
-      : new Date(now.getFullYear(), now.getMonth() - 1, stmtDay);
+  function cardMonthDate(year, month, day) {
+    const last = new Date(year, month + 1, 0).getDate();
+    return new Date(year, month, Math.min(day, last));
+  }
 
-    const parts = String(txDateISO || todayISO()).split('-').map(Number);
-    const txD = new Date(parts[0] || now.getFullYear(), (parts[1] || (now.getMonth() + 1)) - 1, parts[2] || todayD);
-    return txD.getTime() <= lastStmtDate.getTime() ? 'BILLED' : 'UNBILLED';
+  function cardMonthEnd(card, iso, offset = 0) {
+    const [year, month] = String(iso).split('-').map(Number);
+    return formatDateISO(cardMonthDate(year, month - 1 + offset, cardDay(card?.statementDay, 15)));
+  }
+
+  function autoStatementDate(card, date = todayISO()) {
+    const close = cardMonthEnd(card, date);
+    return date <= close ? close : cardMonthEnd(card, date, 1);
+  }
+
+  function statementInfo(card, end, today = todayISO()) {
+    const [year, month, day] = end.split('-').map(Number);
+    const start = cardMonthDate(year, month - 2, cardDay(card?.statementDay, 15));
+    start.setDate(start.getDate() + 1);
+    const closing = new Date(year, month - 1, day);
+    const dueDay = cardDay(card?.dueDay, 5);
+    let due = cardMonthDate(year, month - 1, dueDay);
+    if (due <= closing) due = cardMonthDate(year, month, dueDay);
+    const kind = end <= today ? 'BILLED' : 'UNBILLED';
+    const hasDebt = kind === 'BILLED' && card?.billed > 0;
+    const diff = Math.round((Date.parse(formatDateISO(due)) - Date.parse(today)) / 86400000);
+    const slash = d => `${d.getMonth() + 1}/${d.getDate()}`;
+    return {
+      kind, end, start: formatDateISO(start), due: formatDateISO(due),
+      monthNum: month, monthLabel: `${month}月帳單`, label: `${year}年${month}月帳單`,
+      periodLabel: `${slash(start)} – ${slash(closing)}`,
+      stmtDateLabel: `${slash(closing)} 截數`,
+      dueLabel: `${due.getMonth() + 1}月${due.getDate()}日`,
+      shortDueLabel: slash(due), daysToDue: diff,
+      countdownText: diff < 0 ? (hasDebt ? `已逾期 ${-diff} 天` : '已過到期日')
+        : diff === 0 ? '今日到期' : `${diff} 天後到期`,
+      isOverdue: hasDebt && diff < 0,
+      isUrgent: hasDebt && diff >= 0 && diff <= 5
+    };
+  }
+
+  function getCreditCardCycle(card, bucket, today = todayISO()) {
+    const close = cardMonthEnd(card, today);
+    const last = close <= today ? close : cardMonthEnd(card, today, -1);
+    const billed = statementInfo(card, last, today);
+    const unbilled = statementInfo(card, cardMonthEnd(card, last, 1), today);
+    const useBilled = bucket === 'BILLED' || (bucket !== 'UNBILLED' && card?.billed > 0);
+    const active = useBilled ? billed : unbilled;
+    return { ...active, billed, unbilled, active };
+  }
+
+  function getAutoCardBillingBucket(card, date, today = todayISO()) {
+    return autoStatementDate(card, date || today) <= today ? 'BILLED' : 'UNBILLED';
+  }
+
+  function cardBilling(card, date, chosenEnd, bucket) {
+    const automatic = autoStatementDate(card, date || todayISO());
+    let end = chosenEnd || automatic;
+    // Older callers may supply only the two-bucket selection.
+    if (!chosenEnd && bucket && bucket !== getAutoCardBillingBucket(card, date)) {
+      const cycle = getCreditCardCycle(card);
+      end = bucket === 'BILLED' ? cycle.billed.end : cycle.unbilled.end;
+    }
+    return { billingStatement: end, billingBucket: end <= todayISO() ? 'BILLED' : 'UNBILLED' };
+  }
+
+  function cardStatementLabel(tx) {
+    const end = tx.billingStatement;
+    return end ? `${end.slice(0, 4)}年${Number(end.slice(5, 7))}月帳單`
+      : tx.billingBucket === 'BILLED' ? '已出帳' : '未出帳';
+  }
+
+  // An r16 bucket does not tell us whether the user overrode the bank's closing date.
+  // Preserve the recorded balances and flag only discrepancies for reconciliation.
+  function initializeCardHistory(draft, card, cycle) {
+    for (const tx of draft.transactions) {
+      if (tx.accountKind !== 'CARD' || tx.accountId !== card.id || tx.billingStatement) continue;
+      const bucket = tx.billingBucket || 'UNBILLED';
+      Object.assign(tx, cardBilling(card, tx.date, null, bucket));
+      if (tx.billingStatement !== autoStatementDate(card, tx.date || todayISO())) tx.billingReview = true;
+    }
+    card.lastBillingClose = cycle.billed.end;
+  }
+
+  function rollCardStatement(draft, card, end) {
+    let moved = round2(card.unbilled);
+    const prepayments = [];
+    for (const tx of draft.transactions) {
+      if (tx.accountKind === 'CARD' && tx.accountId === card.id && tx.billingBucket === 'UNBILLED') {
+        if (tx.billingStatement > end) {
+          // Keep later purchases pending even when reopening after a long absence.
+          const effect = { id: card.id, billed: 0, unbilled: 0 };
+          applyTransactionEffect({ cards: [effect], accounts: [], investments: [] }, tx, 1);
+          moved = round2(moved - effect.unbilled);
+        } else {
+          tx.billingBucket = 'BILLED';
+        }
+      }
+      if (tx.toAccountKind === 'CARD' && tx.toAccountId === card.id) {
+        if (tx.unbilledApplied) prepayments.push(tx);
+        else tx.billingBucket = 'BILLED';
+      }
+      if (tx.cardReimbursement?.cardId === card.id && tx.cardReimbursement.bucket === 'UNBILLED') {
+        tx.cardReimbursement.bucket = 'BILLED';
+      }
+    }
+    // Prepayments beyond the closing balance stay with the later purchases.
+    // Retain the split on the original payment so reversal restores both balances.
+    for (const tx of prepayments) {
+      const pending = Math.min(tx.unbilledApplied, Math.max(0, -moved));
+      moved = round2(moved + pending);
+      tx.billedApplied = round2((tx.billedApplied || 0) + tx.unbilledApplied - pending);
+      tx.unbilledApplied = pending;
+      tx.billingBucket = pending ? 'UNBILLED' : 'BILLED';
+      if (!pending) tx.paymentPriority = 'BILLED_FIRST';
+    }
+    card.billed = round2(card.billed + moved);
+    card.unbilled = round2(card.unbilled - moved);
+    card.lastBillingClose = end;
+    return moved;
+  }
+
+  function refreshCardCycles(draft) {
+    for (const card of draft.cards) {
+      const cycle = getCreditCardCycle(card);
+      if (!card.lastBillingClose) initializeCardHistory(draft, card, cycle);
+      else if (card.lastBillingClose < cycle.billed.end) rollCardStatement(draft, card, cycle.billed.end);
+    }
+  }
+
+  function syncCardCycles() {
+    if (!storageStatus.idbHydrated || replacing || !state.cards.some(card =>
+      !card.lastBillingClose || card.lastBillingClose < getCreditCardCycle(card).billed.end)) return;
+    const draft = cloneState();
+    refreshCardCycles(draft);
+    state = draft;
+    notify();
   }
 
   function resolveBankAccountInfo(accId, balId, preferredCurrency, st) {
@@ -1503,6 +1556,7 @@
 
     const mainBank = resolveBankAccountInfo(card.autoPayAccountId, card.autoPayBalanceId, card.currency, s);
 
+    const outstanding = new Map();
     const poolTotals = {};
     const cardEntries = s.transactions.filter(tx =>
       (tx.accountKind === 'CARD' && tx.accountId === cardId) ||
@@ -1519,7 +1573,7 @@
         const effect = { id: cardId, billed: 0, unbilled: 0 };
         applyTransactionEffect({ cards: [effect], accounts: [], investments: [] }, tx, 1);
         if (!effect[field]) continue;
-        entries.push({ pool: tx.poolId || '__unassigned__', amount: effect[field] });
+        entries.push({ id: tx.id, pool: tx.poolId || '__unassigned__', amount: effect[field] });
         movement = round2(movement + effect[field]);
       }
       const queue = [];
@@ -1529,7 +1583,7 @@
       for (const entry of entries) {
         let amount = round2(entry.amount - credit);
         credit = 0;
-        if (amount > 0) queue.push({ pool: entry.pool, amount });
+        if (amount > 0) queue.push({ id: entry.id, pool: entry.pool, amount });
         else {
           while (amount < 0 && first < queue.length) {
             const used = Math.min(-amount, queue[first].amount);
@@ -1541,6 +1595,7 @@
         }
       }
       for (const item of queue.slice(first)) {
+        if (item.id) outstanding.set(item.id, item.amount);
         if (item.pool !== '__unassigned__') poolTotals[item.pool] = round2((poolTotals[item.pool] || 0) + item.amount);
       }
     }
@@ -1624,6 +1679,7 @@
 
     return {
       targetTotal,
+      outstanding,
       mainBank,
       pools: poolsList.sort((a, b) => b.amount - a.amount),
       byBank: Array.from(bankMap.values()).sort((a, b) => b.amount - a.amount)
@@ -3067,6 +3123,10 @@
     checkAccountDeductions,
     getCreditCardCycle,
     getAutoCardBillingBucket,
+    autoStatementDate,
+    cardMonthEnd,
+    statementInfo,
+    cardStatementLabel,
     getCardPoolBreakdown,
     getCardSettlementPlan,
     getAllCardsTransferPlan,
@@ -3106,6 +3166,7 @@
 
     completeOnboarding(baseCurrency, useDemo) {
       state = useDemo ? createDemoState(baseCurrency) : createBlankState(baseCurrency);
+      refreshCardCycles(state);
       notify();
     },
 
@@ -3605,8 +3666,8 @@
         last4: String(payload.last4 || '').replace(/[^0-9]/g, '').slice(-4),
         currency: payload.currency || draft.meta.baseCurrency,
         creditLimit: Math.max(0, round2(payload.creditLimit || 50000)),
-        statementDay: Math.min(28, Math.max(1, Number(payload.statementDay || 15))),
-        dueDay: Math.min(28, Math.max(1, Number(payload.dueDay || 5))),
+        statementDay: cardDay(payload.statementDay, 15),
+        dueDay: cardDay(payload.dueDay, 5),
         billed: Math.max(0, round2(payload.billed || 0)),
         unbilled: Math.max(0, round2(payload.unbilled || 0)),
         theme: payload.theme || 'titanium',
@@ -3614,6 +3675,7 @@
         autoPayBalanceId: payload.autoPayBalanceId || null,
         note: (payload.note || '').trim()
       };
+      card.lastBillingClose = getCreditCardCycle(card).billed.end;
       draft.cards.push(card);
       state = draft;
       notify();
@@ -3630,10 +3692,27 @@
       if (patch.creditLimit != null && Number.isFinite(Number(patch.creditLimit))) {
         card.creditLimit = Math.max(0, round2(patch.creditLimit));
       }
-      if (patch.statementDay != null) card.statementDay = Math.min(28, Math.max(1, Number(patch.statementDay) || 15));
-      if (patch.dueDay != null) card.dueDay = Math.min(28, Math.max(1, Number(patch.dueDay) || 5));
+      const previousDay = card.statementDay;
+      if (patch.statementDay != null) card.statementDay = cardDay(patch.statementDay, 15);
+      if (patch.dueDay != null) card.dueDay = cardDay(patch.dueDay, 5);
       if (patch.billed != null && Number.isFinite(Number(patch.billed))) card.billed = Math.max(0, round2(patch.billed));
       if (patch.unbilled != null && Number.isFinite(Number(patch.unbilled))) card.unbilled = Math.max(0, round2(patch.unbilled));
+      if (previousDay !== card.statementDay) {
+        const cycle = getCreditCardCycle(card);
+        card.lastBillingClose = cycle.billed.end;
+        for (const tx of draft.transactions) {
+          if (tx.accountKind !== 'CARD' || tx.accountId !== cardId) continue;
+          if (tx.billingBucket === 'BILLED') {
+            if (tx.billingStatement > cycle.billed.end) tx.billingReview = true;
+            continue;
+          }
+          const expected = autoStatementDate(card, tx.date || todayISO());
+          const requested = tx.billingManual && tx.billingStatement
+            ? cardMonthEnd(card, tx.billingStatement) : expected;
+          tx.billingStatement = requested > cycle.billed.end ? requested : cycle.unbilled.end;
+          tx.billingReview = requested !== tx.billingStatement;
+        }
+      }
       if (patch.theme != null) card.theme = patch.theme;
       if ('autoPayAccountId' in patch) card.autoPayAccountId = patch.autoPayAccountId || null;
       if ('autoPayBalanceId' in patch) card.autoPayBalanceId = patch.autoPayBalanceId || null;
@@ -3652,33 +3731,12 @@
       notify();
     },
 
+    syncCardCycles,
+
     closeCardStatement(cardId) {
-      const draft = cloneState();
-      const card = draft.cards.find((c) => c.id === cardId);
-      if (!card) return 0;
-      const moved = round2(card.unbilled || 0);
-      if (moved <= 0) return 0;
-      card.billed = round2((card.billed || 0) + moved);
-      card.unbilled = 0;
-      // Roll matching UNBILLED card transactions to BILLED so cross-pool breakdown stays aligned
-      draft.transactions.forEach((tx) => {
-        if (tx.accountKind === 'CARD' && tx.accountId === cardId && (tx.billingBucket || 'UNBILLED') === 'UNBILLED') {
-          tx.billingBucket = 'BILLED';
-        }
-        if (tx.toAccountKind === 'CARD' && tx.toAccountId === cardId) {
-          if (tx.unbilledApplied) {
-            tx.billedApplied = round2((tx.billedApplied || 0) + tx.unbilledApplied);
-            tx.unbilledApplied = 0;
-          }
-          tx.billingBucket = 'BILLED';
-        }
-        if (tx.cardReimbursement?.cardId === cardId && tx.cardReimbursement.bucket === 'UNBILLED') {
-          tx.cardReimbursement.bucket = 'BILLED';
-        }
-      });
-      state = draft;
-      notify();
-      return moved;
+      const before = state.cards.find(c => c.id === cardId)?.billed || 0;
+      syncCardCycles();
+      return round2((state.cards.find(c => c.id === cardId)?.billed || 0) - before);
     },
 
     executeCardReimbursements(items) {
@@ -3798,6 +3856,7 @@
           toBalanceId: null,
           billedApplied,
           unbilledApplied,
+          paymentPriority: targetMode === 'UNBILLED_FIRST' ? 'UNBILLED_FIRST' : 'BILLED_FIRST',
           reimbursementUses: [],
           billingBucket: billedApplied > 0 && unbilledApplied === 0 ? 'BILLED' : 'UNBILLED',
           categoryId: null,
@@ -3856,14 +3915,22 @@
         if (isCardPay) {
           const card = draft.cards.find((c) => c.id === updated.toAccountId);
           const cardCur = (card && card.currency) || updated.settledCurrency || draft.meta.baseCurrency;
-          const bankDeduct = convertBetweenCurrencies(nextAmt, cardCur, updated.currency, draft);
+          const bankDeduct = nextAmt === oldTx.settledAmount ? oldTx.amount
+            : convertBetweenCurrencies(nextAmt, cardCur, updated.currency, draft);
           updated.amount = bankDeduct;
           updated.settledAmount = nextAmt;
           updated.settledCurrency = cardCur;
 
           const availBilled = card ? Math.max(0, round2(card.billed || 0)) : 0;
           const availUnbilled = card ? Math.max(0, round2(card.unbilled || 0)) : 0;
-          if (updated.billingBucket === 'UNBILLED' && availUnbilled > 0 && availBilled === 0) {
+          const unbilledFirst = updated.paymentPriority
+            ? updated.paymentPriority === 'UNBILLED_FIRST'
+            : updated.unbilledApplied > 0 && !updated.billedApplied;
+          if (nextAmt === oldTx.settledAmount && oldTx.billedApplied != null && oldTx.unbilledApplied != null) {
+            // A note-only edit must retain the original payment allocation.
+            updated.billedApplied = oldTx.billedApplied;
+            updated.unbilledApplied = oldTx.unbilledApplied;
+          } else if (unbilledFirst) {
             updated.unbilledApplied = Math.min(nextAmt, availUnbilled);
             updated.billedApplied = round2(nextAmt - updated.unbilledApplied);
           } else {
@@ -3883,7 +3950,7 @@
         }
       }
 
-      if (isCardPay && Array.isArray(oldTx.reimbursementUses)) {
+      if (isCardPay && updated.settledAmount !== oldTx.settledAmount && Array.isArray(oldTx.reimbursementUses)) {
         draft.transactions.splice(idx, 1);
         assignPaymentUses(draft, updated);
         draft.transactions.splice(idx, 0, updated);
@@ -4068,6 +4135,10 @@
       tx.amount = Math.abs(round2(tx.amount));
       tx.settledAmount = tx.settledAmount != null ? Math.abs(round2(tx.settledAmount)) : tx.amount;
       tx.settledCurrency = tx.settledCurrency || tx.currency;
+      if (tx.accountKind === 'CARD') {
+        const card = draft.cards.find(c => c.id === tx.accountId);
+        Object.assign(tx, cardBilling(card, tx.date, tx.billingStatement, tx.billingBucket));
+      }
 
       applyTransactionEffect(draft, tx, 1);
       draft.transactions.unshift(tx);
@@ -4081,9 +4152,28 @@
       const idx = draft.transactions.findIndex((t) => t.id === txId);
       if (idx === -1) return null;
       const oldTx = draft.transactions[idx];
-      applyTransactionEffect(draft, oldTx, -1);
-
       const updated = Object.assign({}, oldTx, patch);
+      if (updated.accountKind === 'CARD') {
+        const card = draft.cards.find(c => c.id === updated.accountId);
+        if (!card) throw new Error('找不到這筆簽帳的信用卡');
+        const changed = updated.date !== oldTx.date || updated.accountId !== oldTx.accountId;
+        const chosen = patch.billingStatement || (!changed && !patch.billingBucket && oldTx.billingStatement);
+        Object.assign(updated, cardBilling(card, updated.date, chosen, patch.billingBucket));
+        if (changed || updated.billingStatement !== oldTx.billingStatement) delete updated.billingReview;
+        if (changed && !patch.billingStatement) delete updated.billingManual;
+      } else {
+        delete updated.billingStatement;
+        delete updated.billingReview;
+        delete updated.billingManual;
+      }
+      if (oldTx.accountKind === 'CARD' && oldTx.accountId === updated.accountId &&
+          updated.accountKind === 'CARD' && oldTx.billingBucket !== updated.billingBucket) {
+        const bd = getCardPoolBreakdown(oldTx.accountId, oldTx.billingBucket || 'UNBILLED', draft);
+        if ((bd.outstanding?.get(txId) || 0) < round2(oldTx.settledAmount ?? oldTx.amount)) {
+          throw new Error('這筆簽帳已有還款或抵扣，請先核對原有找數紀錄，再調整帳期。');
+        }
+      }
+      applyTransactionEffect(draft, oldTx, -1);
       updated.amount = Math.abs(round2(updated.amount));
       updated.settledAmount = updated.settledAmount != null ? Math.abs(round2(updated.settledAmount)) : updated.amount;
       updated.settledCurrency = updated.settledCurrency || updated.currency;
@@ -4129,6 +4219,7 @@
         note: `對應${isReceivable ? '代墊' : '借貸'}原單結清`
       };
 
+      if (targetAccKind === 'CARD') Object.assign(settleTx, cardBilling(dest, settleTx.date));
       applyTransactionEffect(draft, settleTx, 1);
       loanTx.isLoanSettled = true;
       loanTx.settlementTxId = settleTx.id;
@@ -4354,7 +4445,7 @@
             accountKind: isCard ? 'CARD' : 'ACCOUNT',
             accountId: rule.fromAccountId,
             balanceId: isCard ? null : rule.fromBalanceId,
-            billingBucket: isCard ? getAutoCardBillingBucket(cardObj, today) : null,
+            ...(isCard ? cardBilling(cardObj, today) : { billingBucket: null }),
             categoryId: rule.categoryId || 'cat_home',
             subCategoryId: rule.subCategoryId || null,
             subCategoryName: rule.subCategoryName || '',
@@ -4427,7 +4518,7 @@
               accountKind: isCard ? 'CARD' : 'ACCOUNT',
               accountId: rule.fromAccountId,
               balanceId: isCard ? null : rule.fromBalanceId,
-              billingBucket: isCard ? getAutoCardBillingBucket(cardObj, today) : null,
+              ...(isCard ? cardBilling(cardObj, today) : { billingBucket: null }),
               linkedPolicyId: pol ? pol.id : null,
               linkedPolicyName: pol ? pol.name : rule.name,
               policyPrincipalDelta: savingsAmt,
@@ -4458,7 +4549,7 @@
               accountKind: isCard ? 'CARD' : 'ACCOUNT',
               accountId: rule.fromAccountId,
               balanceId: isCard ? null : rule.fromBalanceId,
-              billingBucket: isCard ? getAutoCardBillingBucket(cardObj, today) : null,
+              ...(isCard ? cardBilling(cardObj, today) : { billingBucket: null }),
               categoryId: rule.medicalCategoryId || 'cat_health',
               subCategoryId: 'sub_hl_2',
               subCategoryName: '保費支出',
@@ -5307,7 +5398,7 @@
           accountKind: isCard ? 'CARD' : 'ACCOUNT',
           accountId: payload.fromAccountId || null,
           balanceId: isCard ? null : (fromBal ? fromBal.id : null),
-          billingBucket: isCard ? getAutoCardBillingBucket(cardObj, today) : null,
+          ...(isCard ? cardBilling(cardObj, today) : { billingBucket: null }),
           linkedPolicyId: pol.id,
           linkedPolicyName: pol.name,
           policyPrincipalDelta: savingsAmt,
@@ -5337,7 +5428,7 @@
           accountKind: isCard ? 'CARD' : 'ACCOUNT',
           accountId: payload.fromAccountId || null,
           balanceId: isCard ? null : (fromBal ? fromBal.id : null),
-          billingBucket: isCard ? getAutoCardBillingBucket(cardObj, today) : null,
+          ...(isCard ? cardBilling(cardObj, today) : { billingBucket: null }),
           categoryId: payload.medicalCategoryId || 'cat_health',
           subCategoryId: 'sub_hl_2',
           subCategoryName: '保費支出',

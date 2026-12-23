@@ -8,9 +8,15 @@ function memory() {
   const data = new Map();
   return { getItem: k => data.get(k) ?? null, setItem: (k,v) => data.set(k,v), removeItem: k => data.delete(k) };
 }
-async function app({ indexedDB = new IDBFactory(), localStorage = memory(), fetch } = {}) {
+async function app({ indexedDB = new IDBFactory(), localStorage = memory(), fetch, clock } = {}) {
   const scope = { indexedDB, localStorage, navigator: {}, crypto: require('node:crypto').webcrypto,
     TextEncoder, TextDecoder, atob, btoa, fetch };
+  if (clock) {
+    scope.Date = class extends Date {
+      constructor(...args) { super(...(args.length ? args : [clock.date + 'T12:00:00'])); }
+      static now() { return new this().getTime(); }
+    };
+  }
   scope.window = scope;
   vm.createContext(scope);
   for (const name of ['store','cloud']) vm.runInContext(fs.readFileSync('js/' + name + '.js', 'utf8'), scope);
@@ -94,15 +100,129 @@ test('foreign-currency settlements, wallet funding and precision preserve net wo
   await s.flush();
 });
 
+test('card statement calendar clamps each month independently, including leap days and New Year', async () => {
+  const {store:s} = await app({clock:{date:'2026-12-24'}});
+  init(s);
+  const card = s.addCard({name:'Calendar', statementDay:31, dueDay:30});
+  assert.equal(card.statementDay,31);
+  assert.equal(card.dueDay,30);
+  for (const [today, start, end, due, next] of [
+    ['2026-02-28','2026-02-01','2026-02-28','2026-03-30','2026-03-31'],
+    ['2028-02-28','2028-01-01','2028-01-31','2028-02-29','2028-02-29'],
+    ['2028-03-01','2028-02-01','2028-02-29','2028-03-30','2028-03-31'],
+    ['2026-04-30','2026-04-01','2026-04-30','2026-05-30','2026-05-31'],
+    ['2026-12-31','2026-12-01','2026-12-31','2027-01-30','2027-01-31']
+  ]) {
+    const cycle = s.getCreditCardCycle(card,'BILLED',today);
+    assert.deepEqual([cycle.start,cycle.end,cycle.due,cycle.unbilled.end],[start,end,due,next]);
+    assert.equal(s.getAutoCardBillingBucket(card,end,today),'BILLED');
+    assert.equal(s.getAutoCardBillingBucket(card,cycle.unbilled.start,today),'UNBILLED');
+  }
+  s.updateCard(card.id,{statementDay:29,dueDay:31});
+  const edited = s.getState().cards[0];
+  assert.equal(edited.statementDay,29);
+  assert.equal(edited.dueDay,31);
+  assert.equal(s.getCreditCardCycle(edited,'BILLED','2026-02-28').due,'2026-03-31');
+  await s.flush();
+});
+
+test('17th closing: late purchases, backdating, legacy reconciliation, partial repayment and restart', async () => {
+  const clock = {date:'2026-12-24'};
+  const indexedDB = new IDBFactory();
+  const {store:s}=await app({clock,indexedDB});
+  init(s);
+  const bank=account(s,'Bank','MOP',800);
+  const card=s.addCard({name:'Card',statementDay:17,dueDay:5});
+  const {billed,unbilled}=s.getCreditCardCycle(card);
+  assert.deepEqual([billed.start,billed.end,billed.due],['2026-11-18','2026-12-17','2027-01-05']);
+  assert.deepEqual([unbilled.start,unbilled.end,unbilled.due],['2026-12-18','2027-01-17','2027-02-05']);
+  const charge=(date,amount)=>s.addTransaction({type:'EXPENSE',date,accountKind:'CARD',accountId:card.id,
+    currency:'HKD',amount,settledAmount:amount+1,settledCurrency:'MOP'});
+  const early=charge('2026-12-17',99);
+  const late=charge('2026-12-23',13);
+  assert.equal(early.billingStatement,'2026-12-17');
+  assert.equal(late.billingStatement,'2027-01-17');
+  assert.equal(s.closeCardStatement(card.id),0);
+  const legacy=JSON.parse(s.exportJSON());
+  delete legacy.cards[0].lastBillingClose;
+  for (const tx of legacy.transactions) delete tx.billingStatement;
+  legacy.transactions[0].billingBucket='BILLED';
+  Object.assign(legacy.cards[0],{billed:114,unbilled:0});
+  await s.importJSON(JSON.stringify(legacy));
+  const totals=()=>[s.getState().cards[0].billed,s.getState().cards[0].unbilled];
+  assert.deepEqual(totals(),[114,0]);
+  assert.equal(s.getState().transactions[0].billingReview,true);
+  s.updateTransaction(late.id,{billingStatement:'2027-01-17'});
+  assert.deepEqual(totals(),[100,14]);
+  assert.equal(s.getState().transactions.length,2);
+  assert.equal(s.getState().transactions[0].settledAmount,14);
+  const pay=(amount,mode)=>s.payCardBill(card.id,[{amount,fromAccountId:bank.id,fromBalanceId:bank.balances[0].id}],mode);
+  pay(5,'UNBILLED_FIRST');
+  const payment=s.getState().transactions[0];
+  s.updateCardSettlementTx(payment.id,{amount:5,note:'unchanged'});
+  assert.deepEqual(totals(),[100,9]);
+  assert.throws(()=>s.updateTransaction(late.id,{billingStatement:'2026-12-17'}),/還款/);
+  assert.deepEqual(totals(),[100,9]);
+  assert.equal(balance(s,bank),795);
+  pay(100,'BILLED_FIRST');
+  charge('2027-01-18',19);
+  await s.flush();
+  clock.date='2027-01-20';
+  const {store:again}=await app({clock,indexedDB});
+  const after=()=>[again.getState().cards[0].billed,again.getState().cards[0].unbilled];
+  assert.deepEqual(after(),[9,20]);
+  again.syncCardCycles();
+  assert.deepEqual(after(),[9,20]);
+  again.deleteTransaction(payment.id);
+  assert.deepEqual(after(),[14,20]);
+  assert.equal(balance(again,bank),700);
+  assert.equal(again.getState().transactions.find(t=>t.id===early.id).billingStatement,'2026-12-17');
+  await again.flush();
+});
+
+test('an early payment covering two statements keeps its split through closing and reversal', async () => {
+  const clock = {date:'2026-12-24'};
+  const {store:s} = await app({clock});
+  init(s);
+  const bank = account(s,'Bank','MOP',500);
+  const card = s.addCard({name:'Two periods',statementDay:31,dueDay:20});
+  const charge = (date,amount) => s.addTransaction({type:'EXPENSE',accountKind:'CARD',accountId:card.id,
+    amount,currency:'MOP',date});
+  charge('2026-12-24',30);
+  charge('2027-01-03',80);
+  s.payCardBill(card.id,[{amount:50,fromAccountId:bank.id,fromBalanceId:bank.balances[0].id}],'UNBILLED_FIRST');
+  clock.date = '2026-12-31';
+  s.syncCardCycles();
+  const payment = s.getState().transactions[0];
+  const totals = () => [s.getState().cards[0].billed,s.getState().cards[0].unbilled];
+  assert.deepEqual([payment.billedApplied,payment.unbilledApplied],[30,20]);
+  assert.deepEqual(totals(),[0,60]);
+  s.deleteTransaction(payment.id);
+  assert.deepEqual(totals(),[30,80]);
+  assert.equal(balance(s,bank),500);
+  clock.date = '2027-03-13';
+  s.syncCardCycles();
+  assert.deepEqual(totals(),[110,0]);
+  await s.flush();
+});
+
 test('paid card charges stay settled through later cycles, partial payments and reversal',async()=>{
-  const {store:s}=await app();init(s);
+  const clock = {date:'2026-11-10'};
+  const {store:s}=await app({clock});init(s);
   const bank=account(s,'Bank','MOP',1000),card=s.addCard({name:'Card',currency:'MOP'});
   const [one,two]=s.getState().pools;
   function charge(pool,amount,bucket='UNBILLED'){s.addTransaction({type:'EXPENSE',accountKind:'CARD',accountId:card.id,
     amount,currency:'MOP',billingBucket:bucket,poolId:pool.id})}
   function pay(amount){s.payCardBill(card.id,[{amount,fromAccountId:bank.id,fromBalanceId:bank.balances[0].id}],'BILLED_FIRST')}
   const totals=()=>Object.fromEntries(s.getCardPoolBreakdown(card.id,'BILLED').pools.map(p=>[p.poolId,p.amount]));
-  charge(one,100);s.closeCardStatement(card.id);pay(100);charge(two,100);s.closeCardStatement(card.id);
+  charge(one,100);
+  clock.date = '2026-11-15';
+  assert.equal(s.closeCardStatement(card.id),100);
+  pay(100);
+  clock.date = '2026-11-16';
+  charge(two,100);
+  clock.date = '2026-12-15';
+  assert.equal(s.closeCardStatement(card.id),100);
   assert.deepEqual(totals(),{[two.id]:100});pay(40);assert.deepEqual(totals(),{[two.id]:60});
   s.deleteTransaction(s.getState().transactions[0].id);assert.deepEqual(totals(),{[two.id]:100});await s.flush();
 });

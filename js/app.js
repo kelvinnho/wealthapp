@@ -1897,6 +1897,25 @@
       toastTimerRef.current = setTimeout(() => setToastMsg(''), 2200);
     }, []);
 
+    const editTransaction = tx => setEditorState({ open: true, initialType: tx.type, editingTx: tx, prefillToCardId: null });
+
+    useEffect(() => {
+      let timer;
+      const refresh = () => {
+        clearTimeout(timer);
+        Store.syncCardCycles();
+        const now = new Date();
+        const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+        timer = setTimeout(refresh, tomorrow.getTime() - now.getTime() + 100);
+      };
+      refresh();
+      document.addEventListener('visibilitychange', refresh);
+      return () => {
+        clearTimeout(timer);
+        document.removeEventListener('visibilitychange', refresh);
+      };
+    }, []);
+
     const ASSET_ORDER = ['WALLET', 'CARDS', 'WEALTH'];
     const REPORT_ORDER = ['CASHFLOW', 'NETWORTH', 'INVEST'];
 
@@ -2098,7 +2117,7 @@
               <LedgerView
                 state={state}
                 showToast={showToast}
-                onEditTx={(tx) => setEditorState({ open: true, initialType: tx.type, editingTx: tx, prefillToCardId: null })}
+                onEditTx={editTransaction}
               />
             </div>
           )}
@@ -2145,6 +2164,7 @@
               )}
               {assetSubTab === 'CARDS' && (
                 <CreditCardsView
+                  onEditTx={editTransaction}
                   state={state}
                   showToast={showToast}
                   onFocusChange={handleAssetFocusChange}

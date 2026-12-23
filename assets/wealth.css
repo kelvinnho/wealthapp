@@ -1094,9 +1094,6 @@ video {
   border-color: rgb(244 63 94 / 0.6);
 } .border-sky-200\/50 {
   border-color: rgb(186 230 253 / 0.5);
-} .border-sky-300 {
-  --tw-border-opacity: 1;
-  border-color: rgb(125 211 252 / var(--tw-border-opacity, 1));
 } .border-sky-300\/45 {
   border-color: rgb(125 211 252 / 0.45);
 } .border-sky-300\/55 {
@@ -1220,6 +1217,8 @@ video {
 } .bg-amber-400 {
   --tw-bg-opacity: 1;
   background-color: rgb(251 191 36 / var(--tw-bg-opacity, 1));
+} .bg-amber-400\/10 {
+  background-color: rgb(251 191 36 / 0.1);
 } .bg-amber-400\/15 {
   background-color: rgb(251 191 36 / 0.15);
 } .bg-amber-400\/20 {
@@ -1259,6 +1258,8 @@ video {
 } .bg-emerald-400 {
   --tw-bg-opacity: 1;
   background-color: rgb(52 211 153 / var(--tw-bg-opacity, 1));
+} .bg-emerald-400\/10 {
+  background-color: rgb(52 211 153 / 0.1);
 } .bg-emerald-400\/20 {
   background-color: rgb(52 211 153 / 0.2);
 } .bg-emerald-400\/25 {
@@ -1952,8 +1953,6 @@ video {
   background-color: rgb(0 0 0 / 0.4);
 } .active\:bg-black\/45:active {
   background-color: rgb(0 0 0 / 0.45);
-} .active\:bg-black\/50:active {
-  background-color: rgb(0 0 0 / 0.5);
 } .active\:bg-black\/55:active {
   background-color: rgb(0 0 0 / 0.55);
 } .active\:bg-emerald-500\/25:active {

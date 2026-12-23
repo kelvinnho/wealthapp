@@ -128,8 +128,8 @@
     const [poolId, setPoolId] = useState((state.pools[0] && state.pools[0].id) || 'pool_liquid');
     const [poolAutoLinked, setPoolAutoLinked] = useState(true);
 
-    const [billingBucket, setBillingBucket] = useState('UNBILLED');
-    const [billingAuto, setBillingAuto] = useState(true);
+    const [selectedStatement, setSelectedStatement] = useState(null);
+    const [reviewBilling, setReviewBilling] = useState(false);
 
     const [counterparty, setCounterparty] = useState('');
     const [date, setDate] = useState(Store.todayISO());
@@ -184,6 +184,7 @@
       setPanel('KEYPAD');
       setManualSettled(false);
       manualExpenseCategory.current = null;
+      setReviewBilling(Boolean(editingTx?.billingReview));
 
       if (editingTx) {
         const nextType = editingTx.type === 'LOAN_SETTLEMENT' ? 'INCOME' : editingTx.type;
@@ -224,16 +225,11 @@
         setDate(txD);
         setTime(editingTx.time || Store.nowTimeHM());
 
-        if (editingTx.accountKind === 'CARD') {
-          const cardObj = state.cards.find((c) => c.id === editingTx.accountId);
-          const autoB = Store.getAutoCardBillingBucket(cardObj, txD);
-          const curB = editingTx.billingBucket || autoB;
-          setBillingBucket(curB);
-          setBillingAuto(curB === autoB);
-        } else {
-          setBillingBucket('UNBILLED');
-          setBillingAuto(true);
-        }
+        setManualSettled(editingTx.settledAmount != null && editingTx.settledCurrency !== editingTx.currency);
+        const card = state.cards.find(c => c.id === editingTx.accountId);
+        const savedEnd = editingTx.billingStatement;
+        const keepSelection = savedEnd && (editingTx.billingManual || savedEnd !== Store.autoStatementDate(card, txD));
+        setSelectedStatement(keepSelection ? savedEnd : null);
 
         setCounterparty(editingTx.counterparty || '');
         setNote(editingTx.note || '');
@@ -268,13 +264,7 @@
 
         setDate(todayD);
         setTime(currentTime);
-        if (initialFrom.startsWith('CARD::') && fromObj) {
-          const cardObj = state.cards.find((c) => c.id === fromObj.accountId);
-          setBillingBucket(Store.getAutoCardBillingBucket(cardObj, todayD));
-        } else {
-          setBillingBucket('UNBILLED');
-        }
-        setBillingAuto(true);
+        setSelectedStatement(null);
         setCounterparty('');
         setNote('');
       }
@@ -317,11 +307,22 @@
       [isCardSelected, state.cards, fromOpt]
     );
 
-    useEffect(() => {
-      if (isCardSelected && selectedCardObj && billingAuto) {
-        setBillingBucket(Store.getAutoCardBillingBucket(selectedCardObj, date));
+    const billingAuto = !selectedStatement;
+    const autoEnd = selectedCardObj ? Store.autoStatementDate(selectedCardObj, date) : null;
+    const billingStatement = selectedCardObj ? selectedStatement || autoEnd : null;
+    const statement = billingStatement ? Store.statementInfo(selectedCardObj, billingStatement) : null;
+    const billingBucket = statement?.kind;
+    const statementChoices = useMemo(() => {
+      if (!selectedCardObj || !autoEnd) return [];
+      const cycle = Store.getCreditCardCycle(selectedCardObj);
+      const ends = new Set([cycle.billed.end, cycle.unbilled.end, autoEnd, billingStatement]);
+      // Backdated entries can also belong to an adjacent historical statement.
+      if (autoEnd <= cycle.billed.end) {
+        ends.add(Store.cardMonthEnd(selectedCardObj, autoEnd, -1));
+        ends.add(Store.cardMonthEnd(selectedCardObj, autoEnd, 1));
       }
-    }, [isCardSelected, selectedCardObj, date, billingAuto]);
+      return [...ends].sort().map(end => Store.statementInfo(selectedCardObj, end));
+    }, [selectedCardObj, autoEnd, billingStatement]);
 
     const numericAmount = useMemo(() => Math.max(0, evalCalcExpr(expr)), [expr, evalCalcExpr]);
     const hasOperator = hasCalcOp(expr);
@@ -513,6 +514,7 @@
     handleTypeSwitchRef.current = handleTypeSwitch;
 
     const updateDraftDateTime = (nextDate, nextTime) => {
+      if (date !== nextDate) setReviewBilling(false);
       setDate(nextDate);
       setTime(nextTime);
       if (!editingTx && txType === 'EXPENSE' && !manualExpenseCategory.current) {
@@ -566,9 +568,8 @@
       setCurrency(opt.currency);
       setManualSettled(false);
       if (opt.kind === 'CARD') {
-        const cardObj = state.cards.find((c) => c.id === opt.accountId);
-        setBillingAuto(true);
-        setBillingBucket(Store.getAutoCardBillingBucket(cardObj, date));
+        setReviewBilling(false);
+        setSelectedStatement(null);
       } else if (panel === 'BILLING') {
         setPanel('KEYPAD');
       }
@@ -658,6 +659,7 @@
         subCategoryName: (txType === 'TRANSFER' || txType === 'PAYABLE') ? '' : (selectedSub ? selectedSub.name : ''),
         poolId: showPoolForType ? poolId : null,
         billingBucket: isCardSelected ? billingBucket : null,
+        ...(isCardSelected ? { billingStatement, billingManual: !billingAuto && !reviewBilling, billingReview: reviewBilling } : {}),
         counterparty: (txType === 'RECEIVABLE' || txType === 'PAYABLE') ? counterparty.trim() : '',
         date,
         time,
@@ -665,7 +667,15 @@
       };
 
       if (editingTx) {
-        Store.updateTransaction(editingTx.id, payload);
+        try {
+          if (!Store.updateTransaction(editingTx.id, payload)) {
+            showToast('找不到原有紀錄，請重新開啟');
+            return;
+          }
+        } catch (error) {
+          window.alert(error.message);
+          return;
+        }
         showToast('已更新帳目並同步帳戶餘額');
       } else {
         Store.addTransaction(payload);
@@ -1013,17 +1023,18 @@
                       <button
                         type="button"
                         onClick={() => togglePanel('BILLING')}
-                        className={`h-[58px] px-3.5 flex items-center justify-between gap-2 text-left transition min-w-0 ${panel === 'BILLING' ? activeCellClass : ''}`}
+                        className={`h-[58px] px-2 flex items-center justify-between gap-1 text-left transition min-w-0 ${panel === 'BILLING' ? activeCellClass : ''}`}
                       >
                         <span className={`text-[14px] font-semibold truncate ${
                           billingBucket === 'BILLED' ? 'text-amber-300' : 'text-sky-300'
                         }`}>
-                          {billingBucket === 'BILLED' ? '本期應繳' : '未出帳下期'}
+                          <span className="block text-[13px]">{statement?.label}</span>
+                          <span className="block text-[10.5px] font-normal">{statement?.stmtDateLabel} · {statement?.shortDueLabel} 到期</span>
                         </span>
                         <span className={`text-[10.5px] px-1.5 py-0.5 rounded shrink-0 ${
                           billingAuto ? 'bg-white/10 text-zinc-300' : 'bg-amber-500/20 text-amber-300'
                         }`}>
-                          {billingAuto ? '自動' : '手動'}
+                          {reviewBilling ? '核對' : billingAuto ? '自動' : '手動'}
                         </span>
                       </button>
                     </div>
@@ -1575,53 +1586,22 @@
               </div>
               <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-2.5">
                 <div className="grid grid-cols-2 gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setBillingBucket('UNBILLED');
-                      setBillingAuto(false);
-                      setPanel('KEYPAD');
-                    }}
-                    className={`p-4 rounded-2xl border text-left transition ${
-                      billingBucket === 'UNBILLED'
-                        ? 'bg-sky-400/20 border-sky-300 text-white'
-                        : 'bg-black/45 border-white/[0.08] text-zinc-300'
-                    }`}
-                  >
-                    <div className="text-[15.5px] font-bold">未出帳下期</div>
-                    <div className="text-[12px] text-zinc-400 mt-1">截數日後簽帳，併入下期帳單</div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setBillingBucket('BILLED');
-                      setBillingAuto(false);
-                      setPanel('KEYPAD');
-                    }}
-                    className={`p-4 rounded-2xl border text-left transition ${
-                      billingBucket === 'BILLED'
-                        ? 'bg-amber-400/20 border-amber-300 text-white'
-                        : 'bg-black/45 border-white/[0.08] text-zinc-300'
-                    }`}
-                  >
-                    <div className="text-[15.5px] font-bold">本期應繳</div>
-                    <div className="text-[12px] text-zinc-400 mt-1">截數日當日或之前，計入本期帳單</div>
-                  </button>
+                  {statementChoices.map(info => (
+                    <button key={info.end} type="button" aria-pressed={billingStatement === info.end}
+                      onClick={() => { setReviewBilling(false); setSelectedStatement(info.end); setPanel('KEYPAD'); }}
+                      className={`p-3 rounded-2xl border text-left transition ${billingStatement === info.end
+                        ? 'bg-emerald-400/10 border-emerald-400 text-white' : 'bg-black/45 border-white/[0.08] text-zinc-300'}`}>
+                      <div className="text-[14px] font-bold">{info.label}</div>
+                      <div className="text-[12px] mt-1">{info.periodLabel}</div>
+                      <div className="text-[11px] text-zinc-400 mt-1">{info.kind === 'BILLED' ? '已出帳' : '未出帳'} · {info.shortDueLabel} 到期</div>
+                    </button>
+                  ))}
                 </div>
-
-                {!billingAuto && selectedCardObj && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setBillingAuto(true);
-                      setBillingBucket(Store.getAutoCardBillingBucket(selectedCardObj, date));
-                      setPanel('KEYPAD');
-                    }}
-                    className="w-full py-2.5 rounded-xl bg-white/[0.08] text-[12.5px] font-semibold text-emerald-300"
-                  >
-                    重設為依交易日期（{date}）自動歸分
-                  </button>
-                )}
+                <button type="button" onClick={() => { setReviewBilling(false); setSelectedStatement(null); setPanel('KEYPAD'); }}
+                  className="w-full py-2.5 rounded-xl bg-white/[0.08] text-[12.5px] font-semibold text-emerald-300">
+                  按簽帳日期自動歸入 {Store.statementInfo(selectedCardObj, autoEnd).label}
+                </button>
+                <p className="text-[11.5px] text-zinc-400">截數日當天計入該期。若銀行入帳日期不同，可按銀行月結單選擇帳期。</p>
               </div>
             </div>
           )}
@@ -1683,7 +1663,7 @@
                       type="button"
                       onClick={() => {
                         updateDraftDateTime(q.iso, time);
-                        if (isCardSelected) setBillingAuto(true);
+                        if (isCardSelected) setSelectedStatement(null);
                       }}
                       className={`py-2.5 rounded-xl text-[13.5px] font-semibold border transition ${
                         date === q.iso ? 'bg-white text-black border-white' : 'bg-black/45 text-zinc-200 border-white/[0.08]'
@@ -1707,7 +1687,7 @@
                         onChange={(e) => {
                           if (e.target.value) {
                             updateDraftDateTime(e.target.value, time);
-                            if (isCardSelected) setBillingAuto(true);
+                            if (isCardSelected) setSelectedStatement(null);
                           }
                         }}
                         aria-label="選擇日期"
@@ -3524,7 +3504,7 @@
                                   <span className={`px-1.5 py-0.5 rounded-md text-[9.5px] font-semibold whitespace-nowrap shrink-0 ${
                                     tx.billingBucket === 'BILLED' ? 'bg-amber-500/15 text-amber-300' : 'bg-sky-500/15 text-sky-300'
                                   }`}>
-                                    {tx.billingBucket === 'BILLED' ? '本期' : '下期'}
+                                    {Store.cardStatementLabel(tx)}{tx.billingReview ? ' · 核對' : ''}
                                   </span>
                                 )}
                               </div>
@@ -3655,7 +3635,7 @@
                                 <div className="flex items-start justify-between gap-3">
                                   <span className="text-zinc-500 shrink-0">入帳帳期</span>
                                   <span className={`font-semibold ${tx.billingBucket === 'BILLED' ? 'text-amber-300' : 'text-sky-300'}`}>
-                                    {tx.billingBucket === 'BILLED' ? '本期已出帳應繳' : '未出帳下期累積'}
+                                    {Store.cardStatementLabel(tx)} · {tx.billingBucket === 'BILLED' ? '已出帳' : '未出帳'}
                                   </span>
                                 </div>
                               )}
@@ -3666,8 +3646,8 @@
                                   <span className="text-zinc-500 shrink-0">抵扣明細</span>
                                   <span className="text-emerald-300 font-medium tabular-nums text-right">
                                     {[
-                                      tx.billedApplied > 0 ? `本期 ${Store.formatMoney(tx.billedApplied, tx.settledCurrency || tx.currency)}` : null,
-                                      tx.unbilledApplied > 0 ? `下期 ${Store.formatMoney(tx.unbilledApplied, tx.settledCurrency || tx.currency)}` : null
+                                      tx.billedApplied > 0 ? `已出帳 ${Store.formatMoney(tx.billedApplied, tx.settledCurrency || tx.currency)}` : null,
+                                      tx.unbilledApplied > 0 ? `未出帳 ${Store.formatMoney(tx.unbilledApplied, tx.settledCurrency || tx.currency)}` : null
                                     ].filter(Boolean).join(' · ')}
                                   </span>
                                 </div>
