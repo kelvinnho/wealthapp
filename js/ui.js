@@ -681,7 +681,7 @@
   }
 
   // ---- Portal BottomSheet (z-[60], Never Obstructed by Bottom Nav) ----
-  function BottomSheet({ open, title, subtitle, onClose, footer, children, maxHeight = '86dvh' }) {
+  function BottomSheet({ open, title, subtitle, onClose, footer, children, maxHeight = '86dvh', wrapSubtitle = false }) {
     const headerDragRef = useRef(null);
     if (!open) return null;
 
@@ -718,7 +718,7 @@
             <div className="flex items-center justify-between gap-3">
               <div className="min-w-0">
                 <h3 className="text-[17px] font-semibold text-white truncate">{title}</h3>
-                {subtitle && <p className="text-[12px] text-zinc-400 mt-0.5 truncate">{subtitle}</p>}
+                {subtitle && <p className={`text-[12px] text-zinc-400 mt-0.5 ${wrapSubtitle ? 'break-words' : 'truncate'}`}>{subtitle}</p>}
               </div>
               <button
                 type="button"

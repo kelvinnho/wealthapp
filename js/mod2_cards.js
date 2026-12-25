@@ -99,6 +99,10 @@
 
     // Pay Bill Sheet (Dual Mode: MAIN_FLOW | DIRECT)
     const [payOpen, setPayOpen] = useState(false);
+    const paymentLock = React.useRef(false);
+    const [paymentQuote, setPaymentQuote] = useState(null);
+    const [payDay, setPayDay] = useState(Store.todayISO());
+    const [paymentWarning, setPaymentWarning] = useState('');
     const [payMode, setPayMode] = useState('MAIN_FLOW');
     const [payIncludeReimb, setPayIncludeReimb] = useState(true);
     const [reimbCheckedMap, setReimbCheckedMap] = useState({});
@@ -227,11 +231,15 @@
     }, [focusedCard, bucketFilter, state]);
 
     const focusedCycle = focusedCard ? Store.getCreditCardCycle(focusedCard, bucketFilter) : null;
-    const payPeriod = bucketFilter === 'ALL' ? '全部帳期' : focusedCycle?.label;
+    const payPeriod = bucketFilter === 'ALL' ? '全部帳期'
+      : bucketFilter === 'BILLED' ? '已出帳欠款' : '未出帳簽帳';
+    const [statementFilter, setStatementFilter] = useState(null);
+    const historyEnd = statementFilter || (bucketFilter === 'BILLED' ? focusedCycle?.billed.end : focusedCycle?.unbilled.end);
     const [allHistory, setAllHistory] = useState(false);
     const [historyLimit, setHistoryLimit] = useState(30);
     useEffect(() => {
       setAllHistory(false);
+      setStatementFilter(null);
       setHistoryLimit(30);
     }, [focusedCardId, bucketFilter]);
 
@@ -239,18 +247,28 @@
       if (!focusedCard) return [];
       return state.transactions.filter(tx => {
         const charge = tx.accountKind === 'CARD' && tx.accountId === focusedCard.id;
+        if (statementFilter && !allHistory) return charge && tx.billingStatement === statementFilter;
         if (!allHistory && bucketFilter !== 'ALL') {
           return charge && tx.billingBucket === bucketFilter &&
-            tx.billingStatement?.slice(0, 7) === focusedCycle.end.slice(0, 7);
+            tx.billingStatement?.slice(0, 7) === historyEnd.slice(0, 7);
         }
         return charge || (tx.toAccountKind === 'CARD' && tx.toAccountId === focusedCard.id)
           || tx.cardReimbursement?.cardId === focusedCard.id;
       }).sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.time || '').localeCompare(a.time || ''));
-    }, [focusedCard, state.transactions, bucketFilter, allHistory, focusedCycle?.end]);
+    }, [focusedCard, state.transactions, bucketFilter, allHistory, historyEnd, statementFilter]);
 
-    const reviewCount = useMemo(() => focusedCard
-      ? state.transactions.filter(tx => tx.accountKind === 'CARD' && tx.accountId === focusedCard.id && tx.billingReview).length
-      : 0, [focusedCard, state.transactions]);
+    const [reviewOpen, setReviewOpen] = useState(false);
+    const reviews = useMemo(() => focusedCard ? Store.getCardReviews(focusedCard.id, state) : [], [focusedCard, state]);
+    const reviewAmount = Store.round2(reviews.reduce((sum, row) => sum + row.amount, 0));
+    const confirmReview = (row, suggested) => {
+      const end = suggested ? row.end : row.recorded;
+      try {
+        if (!Store.resolveCardReview(row.id, end, suggested)) return showToast('帳期已更新，請重新查看');
+        if (reviews.length === 1) setReviewOpen(false);
+        setBucketFilter(end <= Store.todayISO() ? 'BILLED' : 'UNBILLED');
+        showToast('已確認帳期');
+      } catch (error) { window.alert(error.message); }
+    };
 
     const getThemeObj = (id) => Store.CARD_THEMES.find((t) => t.id === id) || Store.CARD_THEMES[1];
     const getPoolObj = (pid) => (pid ? state.pools.find((p) => p.id === pid) : null);
@@ -307,6 +325,8 @@
     const handleSaveEditCard = () => {
       if (!focusedCard) return;
       const [autoPayAccountId, autoPayBalanceId] = editDraft.autoPayKey ? editDraft.autoPayKey.split('::') : [null, null];
+      if ((editDraft.statementDay !== focusedCard.statementDay || editDraft.dueDay !== focusedCard.dueDay) &&
+          !window.confirm('已確認的舊帳期及到期日會保留。受影響的未出帳簽帳會列為待核對。要儲存新設定嗎？')) return;
       Store.updateCard(focusedCard.id, {
         name: editDraft.name,
         last4: editDraft.last4,
@@ -342,7 +362,7 @@
       }
       const deductAmt = calcBankDeductAmt(tr.remainingAmount, focusedCard.currency, tr.fromAccountId, tr.fromBalanceId);
       const ok = await confirmDeductions([{ accountId: tr.fromAccountId, balanceId: tr.fromBalanceId, delta: -deductAmt }]);
-      if (!ok) return;
+      if (!ok || Store.getState() !== state) return;
 
       const cnt = Store.executeCardReimbursements([{
         cardId: focusedCard.id,
@@ -383,7 +403,7 @@
         });
       });
       const ok = await confirmDeductions(simEvents);
-      if (!ok) return;
+      if (!ok || Store.getState() !== state) return;
 
       const cnt = Store.executeCardReimbursements(
         pending.map((tr) => ({
@@ -427,9 +447,9 @@
         delta: -calcBankDeductAmt(it.amountInCardCur, it.cardCurrency, it.fromAccountId, it.fromBalanceId)
       }));
       const ok = await confirmDeductions(simEvents);
-      if (!ok) return;
+      if (!ok || Store.getState() !== state) return;
 
-      const cnt = Store.executeCardReimbursements(items);
+      const cnt = Store.executeCardReimbursements(items, state);
       if (cnt > 0) {
         showToast(`已從 ${route.fromShortName} 轉入 ${route.toLabel}（${cnt} 筆）`);
       }
@@ -471,13 +491,38 @@
         return;
       }
       const ok = await confirmDeductions(simEvents);
-      if (!ok) return;
+      if (!ok || Store.getState() !== state) return;
 
-      const cnt = Store.executeCardReimbursements(items);
+      const cnt = Store.executeCardReimbursements(items, state);
       if (cnt > 0) {
         showToast(`已一鍵完成全部 ${cnt} 筆跨戶歸墊轉帳`);
       }
     };
+
+    const quote = focusedPlan && {
+      date:payDay, period:focusedCycle.end, due:focusedCycle.due,
+      amount:focusedPlan.targetTotal, total:Store.round2(focusedCard.billed + focusedCard.unbilled),
+      main:focusedPlan.mainBank?.key, mainName:focusedPlan.mainBank?.label,
+      mainBalance:focusedPlan.mainBank?.balanceAmount,
+      routes:focusedPlan.inboundTransfers.map(t => [t.fromKey,t.fromLabel,t.remainingAmount,t.remainingInSourceCur,t.fromBalance,t.pools]),
+      rates:state.meta.fxRates, currency:focusedCard.currency, bucket:bucketFilter
+    };
+    const quoteChanged = payOpen && JSON.stringify(quote) !== JSON.stringify(paymentQuote);
+    useEffect(() => {
+      if (!payOpen) return;
+      const check = () => {
+        Store.syncCardCycles();
+        setPayDay(Store.todayISO());
+      };
+      const interval = setInterval(check, 30000);
+      window.addEventListener('focus',check);
+      document.addEventListener('visibilitychange',check);
+      return () => {
+        clearInterval(interval);
+        window.removeEventListener('focus',check);
+        document.removeEventListener('visibilitychange',check);
+      };
+    }, [payOpen]);
 
     const openPayBillSheet = (preferredMode) => {
       if (!focusedCard || !focusedPlan) return;
@@ -487,6 +532,10 @@
         return;
       }
 
+      paymentLock.current = false;
+      setPaymentWarning('');
+      setPayDay(Store.todayISO());
+      setPaymentQuote({...quote,date:Store.todayISO()});
       const mainKey = focusedPlan.mainBank ? focusedPlan.mainBank.key : defaultBankKey;
       const targetAmt = focusedPlan.targetTotal;
       setDirectPayKey(mainKey);
@@ -503,8 +552,38 @@
       setPayOpen(true);
     };
 
+    const verifyPayment = async () => {
+      Store.syncCardCycles();
+      setPayDay(Store.todayISO());
+      if (!await Store.isLedgerCurrent()) {
+        setPaymentWarning('其他分頁已更新帳本，請重新載入後再找數。');
+        return false;
+      }
+      if (Store.getState() !== state || paymentQuote.date !== Store.todayISO()) {
+        setPaymentWarning('帳本或日期已更新，請重新確認。');
+        return false;
+      }
+      return true;
+    };
+
     const handleConfirmPayment = async () => {
-      if (!focusedCard || !focusedPlan) return;
+      if (paymentLock.current || !focusedCard || !focusedPlan) return;
+      if (quoteChanged || paymentWarning) {
+        if (!focusedPlan.targetTotal) setPayOpen(false);
+        else openPayBillSheet(payMode);
+        return;
+      }
+      paymentLock.current = true;
+      try {
+        if (await verifyPayment()) await submitPayment();
+      } catch (error) {
+        setPaymentWarning(error.message);
+      } finally {
+        paymentLock.current = false;
+      }
+    };
+
+    const submitPayment = async () => {
       if (Number(directPayAmount) > focusedTotal) {
         showToast('找數金額超過此卡總欠款');
         return;
@@ -523,13 +602,14 @@
         const [accId, balId] = directPayKey.split('::');
         const deductAmt = calcBankDeductAmt(Number(directPayAmount), focusedCard.currency, accId, balId);
         const ok = await confirmDeductions([{ accountId: accId, balanceId: balId, delta: -deductAmt }]);
-        if (!ok) return;
+        if (!ok || !await verifyPayment()) return;
 
         const cnt = Store.payCardBill(
           focusedCard.id,
           [{ fromAccountId: accId, fromBalanceId: balId, amount: Number(directPayAmount) }],
-          directPayTarget
+          directPayTarget, state
         );
+        if (!cnt) setPaymentWarning('帳本已更新，請重新確認找數金額及戶口。');
         if (cnt > 0) {
           setPayOpen(false);
           showToast(`已完成找數 ${Store.formatMoney(directPayAmount, focusedCard.currency)}`);
@@ -581,7 +661,7 @@
         });
 
         const ok = await confirmDeductions(simEvents);
-        if (!ok) return;
+        if (!ok || !await verifyPayment()) return;
 
         const res = Store.settleCardWithReimbursements(
           focusedCard.id,
@@ -593,9 +673,10 @@
             amount: Number(directPayAmount),
             note: `由主找數戶口（${focusedPlan.mainBank.label}）清償找數`
           },
-          bucketFilter === 'UNBILLED' ? 'UNBILLED_FIRST' : 'BILLED_FIRST'
+          bucketFilter === 'UNBILLED' ? 'UNBILLED_FIRST' : 'BILLED_FIRST', state
         );
 
+        if (!res.payCount) setPaymentWarning('帳本已更新，請重新確認找數金額及戶口。');
         if (res.payCount > 0) {
           setPayOpen(false);
           if (res.reimbCount > 0) {
@@ -631,6 +712,7 @@
                   const theme = getThemeObj(card.theme);
                   const isLast = idx === state.cards.length - 1;
                   const plan = Store.getCardSettlementPlan(card.id, cardBucket, state);
+                  const review = Store.getCardReviews(card.id, state);
 
                   return (
                     <button
@@ -660,8 +742,9 @@
                                 <span className="text-[11px] text-white/55 tabular-nums shrink-0">•{card.last4}</span>
                               )}
                             </div>
-                            <div className="text-[11px] text-white/75 truncate mt-0.5 tabular-nums">
-                              {plan.mainBank ? plan.mainBank.shortName : '未設主戶'} · {cycle.monthLabel} · {cycle.shortDueLabel} 到期
+                            <div className="text-[11px] text-white/75 mt-0.5 tabular-nums">
+                              {review.length ? `待核對 ${Store.formatMoney(review.reduce((sum,r)=>sum+r.amount,0),card.currency)}`
+                                : cycle.due ? `${cycle.monthLabel} · ${cycle.shortDueLabel} 到期 · ${cycle.countdownText}` : '到期日待核對'}
                             </div>
                           </div>
                         </div>
@@ -676,7 +759,7 @@
                                 待轉 {Store.formatMoney(plan.totalInboundRemaining, card.currency)}
                               </span>
                             ) : (card.billed || 0) > 0 ? (
-                              <span className="text-amber-300 font-medium">{cycle.billed.monthLabel} {Store.formatMoney(card.billed, card.currency)}</span>
+                              <span className="text-amber-300 font-medium">已出帳 {Store.formatMoney(card.billed, card.currency)}</span>
                             ) : (
                               <span className="text-sky-200/80">未出帳 {ratio}%</span>
                             )}
@@ -692,7 +775,7 @@
                           <div className="flex items-center justify-between text-[11px] text-white/70 tabular-nums">
                             <span>
                               {(card.billed || 0) > 0
-                                ? `${cycle.billed.monthLabel} ${Store.formatMoney(card.billed, card.currency)} · ${cycle.unbilled.monthLabel} ${Store.formatMoney(card.unbilled || 0, card.currency)}`
+                                ? `已出帳 ${Store.formatMoney(card.billed, card.currency)} · 未出帳 ${Store.formatMoney(card.unbilled || 0, card.currency)}`
                                 : `額度 ${Store.formatMoney(card.creditLimit, card.currency)} (${ratio}%)`}
                             </span>
                             <span>展開 ›</span>
@@ -807,7 +890,7 @@
                 : focusedTotal;
 
               const periodHeadline = isBilledView
-                ? `${billedInfo.label} · ${billedInfo.periodLabel}`
+                ? (focusedCard.billed <= 0 ? '已出帳欠款已清' : activeInfo.due ? `最早待繳 · ${activeInfo.label}` : '已出帳 · 到期日待核對')
                 : isUnbilledView
                 ? `${unbilledInfo.label} · ${unbilledInfo.periodLabel}`
                 : `${billedInfo.monthLabel}＋${unbilledInfo.monthLabel}`;
@@ -818,13 +901,8 @@
                 ? 'bg-sky-500/25 border-sky-300/45 text-sky-100'
                 : 'bg-amber-400/25 border-amber-300/50 text-amber-200';
 
-              const badgeText = isBilledView
-                ? `${billedInfo.countdownText} (${billedInfo.dueLabel})`
-                : isUnbilledView
-                ? `${unbilledInfo.countdownText} (${unbilledInfo.dueLabel})`
-                : (focusedCard.billed > 0
-                    ? `${billedInfo.monthLabel} ${billedInfo.dueLabel} 到期`
-                    : `${unbilledInfo.monthLabel} ${unbilledInfo.dueLabel} 到期`);
+              const badgeText = isBilledView && focusedCard.billed <= 0 ? '已清' : activeInfo.due
+                ? `${activeInfo.countdownText} (${activeInfo.dueLabel})` : '到期日待核對';
 
               return (
                 <div
@@ -847,7 +925,7 @@
                             <span className="text-[11.5px] text-white/60 tabular-nums shrink-0">•••• {focusedCard.last4}</span>
                           )}
                         </div>
-                        <div className="text-[11.5px] text-white/80 mt-1 tabular-nums truncate">
+                        <div className="text-[11.5px] text-white/80 mt-1 tabular-nums">
                           {periodHeadline}
                         </div>
                       </div>
@@ -870,10 +948,10 @@
                   </div>
 
                   {/* Row 3: Dynamic Hero Amount (Switches Live Between 本期 / 下期 / 總額) */}
-                  <div className="relative flex items-end justify-between gap-2">
+                  <div className="relative flex flex-wrap items-end justify-between gap-2">
                     <div className="min-w-0">
                       <div className="text-[11.5px] text-white/70 mb-0.5">{heroLabel}</div>
-                      <div className={`text-[28px] font-bold tabular-nums tracking-tight leading-tight whitespace-nowrap overflow-hidden text-ellipsis ${
+                      <div className={`text-[28px] font-bold tabular-nums tracking-tight leading-tight break-words ${
                         isBilledView ? 'text-white' : isUnbilledView ? 'text-sky-100' : 'text-white'
                       }`}>
                         {Store.formatMoney(heroAmount, focusedCard.currency)}
@@ -893,6 +971,29 @@
                     )}
                   </div>
 
+                  {(focusedCycle.statements.length > 0 || focusedCycle.unknownAmount > 0) && (
+                    <div className="relative text-[11.5px] space-y-1 tabular-nums">
+                      {focusedCycle.statements.map(row => (
+                        <button type="button" key={row.end + row.due}
+                          className="w-full flex flex-wrap justify-between gap-x-1 text-left py-1"
+                          onClick={() => {
+                            setAllHistory(false);
+                            setHistoryLimit(30);
+                            setCardDetailTab('HISTORY');
+                            setStatementFilter(row.end);
+                          }}>
+                          <span className={row.isOverdue ? 'text-rose-200' : 'text-white/80'}>
+                            {row.monthLabel} · {row.due} 到期{row.isOverdue ? ' · ' + row.countdownText : ''}
+                          </span>
+                          <span>{Store.formatMoney(row.amount, focusedCard.currency)} ›</span>
+                        </button>
+                      ))}
+                      {focusedCycle.unknownAmount > 0 && (
+                        <div className="text-amber-200">到期日待核對 · {Store.formatMoney(focusedCycle.unknownAmount, focusedCard.currency)}</div>
+                      )}
+                    </div>
+                  )}
+
                   {/* Row 4: Interactive 本期 / 下期 Glass Tiles (Each Displays Its Own Billing Month & Deadline) */}
                   <div className="relative grid grid-cols-2 gap-2">
                     <button
@@ -906,9 +1007,9 @@
                     >
                       <div className="flex flex-wrap items-center justify-between gap-x-1 text-[10.5px]">
                         <span className={isBilledView ? 'text-amber-200 font-semibold' : 'text-white/70'}>
-                          {billedInfo.monthLabel} · 已出帳
+                          已出帳待繳
                         </span>
-                        <span className="text-white/60 tabular-nums shrink-0">{billedInfo.shortDueLabel} 到期</span>
+                        <span className="text-white/60 tabular-nums shrink-0">{focusedCycle.statements[0] ? focusedCycle.statements[0].shortDueLabel + ' 最早到期' : focusedCard.billed > 0 ? '待核對' : '已清'}</span>
                       </div>
                       <div className="text-[15.5px] font-bold text-amber-300 tabular-nums mt-1">
                         {Store.formatMoney(focusedCard.billed || 0, focusedCard.currency)}
@@ -1154,10 +1255,11 @@
                   ]}
                 />
 
-                {reviewCount > 0 && (
+                {reviews.length > 0 && (
                   <button type="button" className="w-full rounded-xl bg-amber-400/10 px-3 py-2 text-left text-[12px] text-amber-300"
-                    onClick={() => { setCardDetailTab('HISTORY'); setAllHistory(true); }}>
-                    {reviewCount} 筆簽帳的帳期與日期推算不同，請對照月結單核對 ›
+                    onClick={() => setReviewOpen(true)}>
+                    核對帳期 · {reviews.length} 筆 · 未清 {Store.formatMoney(reviewAmount, focusedCard.currency)} ›
+                    <span className="block mt-1">按簽帳日推算最早可能於 {reviews.map(r => r.due).sort()[0]} 到期</span>
                   </button>
                 )}
 
@@ -1309,12 +1411,12 @@
                 {cardDetailTab === 'HISTORY' && (
                 <div className="rounded-2xl bg-[#111116] border border-white/[0.08] overflow-hidden">
                   <div className="px-3.5 py-2.5 border-b border-white/[0.06] flex items-center justify-between">
-                    {bucketFilter === 'ALL' ? (
+                    {bucketFilter === 'ALL' && !statementFilter ? (
                       <span className="text-[12px] font-semibold text-zinc-300">全部紀錄</span>
                     ) : (
                       <button type="button" className="text-[12px] font-semibold text-emerald-400"
                         onClick={() => { setAllHistory(!allHistory); setHistoryLimit(30); }}>
-                        {allHistory ? '全部紀錄 · 返回所選帳單' : `${focusedCycle.label} · 查看全部`}
+                        {allHistory ? '全部紀錄 · 返回所選帳單' : `${Store.cardStatementLabel({billingStatement:historyEnd})} · 查看全部`}
                       </button>
                     )}
                     <span className="text-[11px] text-zinc-500 tabular-nums">{cardTransactions.length} 筆</span>
@@ -1582,12 +1684,37 @@
           </div>
         </BottomSheet>
 
+        <BottomSheet open={reviewOpen && Boolean(focusedCard)} title="核對帳期"
+          subtitle="請按銀行月結單逐筆確認" onClose={() => setReviewOpen(false)}>
+          {focusedCard && reviews.map(row => (
+            <div key={row.id} className="py-3 border-b border-white/10 space-y-2 text-[12px] text-zinc-300">
+              <div className="font-semibold text-white">{row.date} · {row.title} · 未清 {Store.formatMoney(row.amount, focusedCard.currency)}</div>
+              <div>原分類為{row.original === 'BILLED' ? '已出帳' : '未出帳'}，目前記於 {row.recorded} 截數{row.recordedDue && `，${row.recordedDue} 到期`}</div>
+              <div>推算於 {row.end} 截數，可能於 {row.due} 到期</div>
+              {row.protected && <p className="text-amber-300">已有還款或抵扣。跨已出帳及未出帳改期前，請在明細核對相關找數及抵扣紀錄。</p>}
+              <div className="flex gap-2">
+                <button type="button" className="flex-1 rounded-xl bg-emerald-400/15 text-emerald-300 p-2.5"
+                  onClick={() => confirmReview(row,true)}>採用推算帳期</button>
+                {row.recorded === row.end && !row.recordedDue ? (
+                  <button type="button" className="flex-1 rounded-xl bg-white/10 p-2.5"
+                    onClick={() => setReviewOpen(false)}>稍後核對</button>
+                ) : (
+                  <button type="button" className="flex-1 rounded-xl bg-white/10 p-2.5"
+                    onClick={() => confirmReview(row,false)}>確認原帳期</button>
+                )}
+              </div>
+            </div>
+          ))}
+        </BottomSheet>
+
         {/* Sheet 2: Smart Card Bill Payment (Main-Account Flow with Reimbursements OR Direct Override) */}
         <BottomSheet
           open={payOpen && Boolean(focusedCard && focusedPlan)}
+          wrapSubtitle
           title={focusedCard ? `找數還款 · ${payPeriod}` : '找數還款'}
           subtitle={focusedCard && (bucketFilter === 'ALL' ? `${focusedCard.name} · 先還已出帳欠款`
-            : `${focusedCard.name} · ${focusedCycle.periodLabel} · ${focusedCycle.shortDueLabel} 到期`)}
+            : focusedCycle.due ? `${focusedCard.name} · ${focusedCycle.label} · ${focusedCycle.due} 到期`
+            : `${focusedCard.name} · 到期日待核對`)}
           onClose={() => setPayOpen(false)}
           footer={
             <button
@@ -1595,7 +1722,8 @@
               onClick={handleConfirmPayment}
               className="w-full py-3.5 rounded-2xl bg-emerald-400 text-black text-[15px] font-bold active:scale-[0.99] transition"
             >
-              {payMode === 'MAIN_FLOW'
+              {quoteChanged || paymentWarning ? (focusedPlan?.targetTotal ? '更新資料並重新確認' : '返回信用卡核對帳期') :
+                payMode === 'MAIN_FLOW'
                 ? (payIncludeReimb && focusedPlan && focusedPlan.inboundTransfers.some((tr) => !tr.isDone && reimbCheckedMap[tr.fromKey])
                     ? `執行歸墊並由主戶找數 ${focusedCard ? Store.formatMoney(directPayAmount, focusedCard.currency) : ''}`
                     : `由主戶清償找數 ${focusedCard ? Store.formatMoney(directPayAmount, focusedCard.currency) : ''}`)
@@ -1605,6 +1733,18 @@
         >
           {focusedCard && focusedPlan && (
             <div className="space-y-4">
+              {(quoteChanged || paymentWarning) && (
+                <div role="alert" className="rounded-xl bg-amber-500/10 text-amber-300 p-3 space-y-1 text-[12px]">
+                  <div>{paymentWarning || '帳期或找數資料已變更，請重新確認。'}</div>
+                  {[paymentQuote,quote].map((item,index) => (
+                    <div key={index}>
+                      {index ? '最新' : '原先'} · {item.period} 截數 · 待繳 {Store.formatMoney(item.amount,item.currency)}
+                      <div>{item.due || '待核對'} 到期 · 主戶 {item.mainName}</div>
+                      <div>歸墊 {item.routes.map(([,name,amount]) => name + ' ' + Store.formatMoney(amount,item.currency)).join('、') || '無'}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
               <SegmentedControl
                 value={payMode}
                 onChange={setPayMode}

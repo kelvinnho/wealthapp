@@ -1,9 +1,9 @@
-// store.js · Stage 6 r17 (IndexedDB + Light/Dark Theme + HK/MO Terminology)
+// store.js · Stage 6 r18 (IndexedDB + Light/Dark Theme + HK/MO Terminology)
 (function () {
   'use strict';
 
   const STORAGE_KEY = 'wealth_pwa_state_v19';
-  const APP_VERSION = 'Stage 6 r17';
+  const APP_VERSION = 'Stage 6 r18';
   const SCHEMA_VERSION = '1.9';
 
   const CURRENCIES = [
@@ -755,6 +755,12 @@
   }
 
   const RECOVERY_KEY = STORAGE_KEY + '_before_restore';
+  const CARD_UPGRADE_KEY = STORAGE_KEY + '_before_card_upgrade';
+  function needsCardUpgrade(raw) {
+    return raw?.cards?.some(card => !card.lastBillingClose) ||
+      raw?.transactions?.some(tx => tx.billingReview && !tx.billingOriginal ||
+        tx.billingStatement && !tx.billingDue && !tx.billingReview && raw.meta?.appVersion === 'Stage 6 r17');
+  }
   const storageListeners = new Set();
   let expectedDB = null;
   let expectedMirror = null;
@@ -810,7 +816,7 @@
     });
   }
 
-  function writeRecord(db, next, previous) {
+  function writeRecord(db, next, previous, upgrade) {
     return new Promise((resolve, reject) => {
       const tx = db.transaction(IDB_STORE, 'readwrite');
       const kv = tx.objectStore(IDB_STORE);
@@ -822,6 +828,7 @@
           tx.abort();
           return;
         }
+        if (upgrade) kv.put(upgrade, CARD_UPGRADE_KEY);
         if (previous) kv.put(previous, RECOVERY_KEY);
         kv.put(next, IDB_KEY);
       };
@@ -831,13 +838,13 @@
     });
   }
 
-  async function saveSnapshot(next, previous) {
+  async function saveSnapshot(next, previous, upgrade) {
     const db = await openIdb();
     if (db) delete next.meta.fallbackBase;
     else next.meta.fallbackBase = fallbackBase;
     const serialized = JSON.stringify(next);
     if (db) {
-      await writeRecord(db, next, previous);
+      await writeRecord(db, next, previous, upgrade);
       expectedDB = versionOf(next);
       storageStatus.engine = 'IndexedDB';
       try {
@@ -850,6 +857,7 @@
       if (!globalThis.navigator?.locks) throw new Error('瀏覽器未提供安全的本機寫入功能，請匯出帳本。');
       await navigator.locks.request(STORAGE_KEY, () => {
         if (versionOf(readMirror(STORAGE_KEY)) !== expectedMirror) throw new Error('其他分頁已修改帳本，請先匯出本頁再重新載入。');
+        if (upgrade) localStorage.setItem(CARD_UPGRADE_KEY, JSON.stringify(upgrade));
         if (previous) localStorage.setItem(RECOVERY_KEY, JSON.stringify(previous));
         localStorage.setItem(STORAGE_KEY, serialized);
       });
@@ -936,27 +944,39 @@
   const ready = (async () => {
     try {
       const db = await openIdb();
+      let source = expectedMirror ? readMirror(STORAGE_KEY) : null;
       if (db) {
         const raw = await readRecord(db, IDB_KEY);
         expectedDB = versionOf(raw);
         if (expectedMirror && Object.prototype.hasOwnProperty.call(state.meta, 'fallbackBase') && raw && expectedDB !== state.meta.fallbackBase) {
           const alternate = state;
+          source = raw;
           state = migrateState(raw);
-          await writeRecord(db, state, alternate);
+          await writeRecord(db, state, alternate, needsCardUpgrade(raw) ? raw : null);
           try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (_) {}
           storageStatus.notice = '發現兩份不同的本機帳本。已載入資料庫版本；另一份可在設定的還原點取回。';
         }
         if (raw && !Object.hasOwn(state.meta, 'fallbackBase') && (raw.meta?.commitId || !state.meta.onboardingDone ||
             !expectedMirror || Date.parse(raw.meta?.updatedAt || '') >= Date.parse(state.meta.updatedAt || ''))) {
+          source = raw;
           state = migrateState(raw);
         } else if (state.meta.onboardingDone && expectedMirror) {
           delete state.meta.fallbackBase;
-          await writeRecord(db, state);
+          await writeRecord(db, state, undefined, needsCardUpgrade(source) ? source : null);
           expectedDB = versionOf(state);
           try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (_) {}
         }
         if (globalThis.navigator?.storage?.persist) navigator.storage.persist()
           .then(ok => { storageStatus.persisted = Boolean(ok); }).catch(() => {});
+      }
+      if (needsCardUpgrade(source)) {
+        const upgraded = JSON.parse(JSON.stringify(state));
+        refreshCardCycles(upgraded);
+        upgraded.meta.commitId = uid('upgrade');
+        upgraded.meta.revision = (Number(state.meta.revision) || 0) + 1;
+        upgraded.meta.updatedAt = new Date().toISOString();
+        await saveSnapshot(upgraded, undefined, source);
+        state = upgraded;
       }
       storageStatus.idbHydrated = true;
       applyThemeToDOM(state.meta.theme);
@@ -1005,7 +1025,9 @@
   }
 
   async function replaceLedger(raw, expected = state) {
-    const next = migrateState(validateBackup(raw));
+    validateBackup(raw);
+    const upgrade = needsCardUpgrade(raw) ? JSON.parse(JSON.stringify(raw)) : null;
+    const next = migrateState(raw);
     refreshCardCycles(next);
     await ready;
     await pendingWrite;
@@ -1015,7 +1037,7 @@
       next.meta.commitId = uid('restore');
       next.meta.revision = Math.max(Number(state.meta.revision) || 0, Number(next.meta.revision) || 0) + 1;
       next.meta.updatedAt = new Date().toISOString();
-      await saveSnapshot(next, state);
+      await saveSnapshot(next, state, upgrade);
       state = next;
       setSaveStatus('saved');
       applyThemeToDOM(next.meta.theme);
@@ -1374,7 +1396,7 @@
     return date <= close ? close : cardMonthEnd(card, date, 1);
   }
 
-  function statementInfo(card, end, today = todayISO()) {
+  function statementInfo(card, end, today = todayISO(), savedDue) {
     const [year, month, day] = end.split('-').map(Number);
     const start = cardMonthDate(year, month - 2, cardDay(card?.statementDay, 15));
     start.setDate(start.getDate() + 1);
@@ -1382,6 +1404,7 @@
     const dueDay = cardDay(card?.dueDay, 5);
     let due = cardMonthDate(year, month - 1, dueDay);
     if (due <= closing) due = cardMonthDate(year, month, dueDay);
+    if (savedDue) due = new Date(savedDue + 'T00:00:00');
     const kind = end <= today ? 'BILLED' : 'UNBILLED';
     const hasDebt = kind === 'BILLED' && card?.billed > 0;
     const diff = Math.round((Date.parse(formatDateISO(due)) - Date.parse(today)) / 86400000);
@@ -1400,7 +1423,7 @@
     };
   }
 
-  function getCreditCardCycle(card, bucket, today = todayISO()) {
+  function getCardCalendar(card, bucket, today = todayISO()) {
     const close = cardMonthEnd(card, today);
     const last = close <= today ? close : cardMonthEnd(card, today, -1);
     const billed = statementInfo(card, last, today);
@@ -1408,6 +1431,33 @@
     const useBilled = bucket === 'BILLED' || (bucket !== 'UNBILLED' && card?.billed > 0);
     const active = useBilled ? billed : unbilled;
     return { ...active, billed, unbilled, active };
+  }
+
+  function getCreditCardCycle(card, bucket, today = todayISO(), s = state) {
+    const cycle = getCardCalendar(card, bucket, today);
+    const groups = new Map();
+    let unknownAmount = Math.max(0, round2(card?.billed || 0));
+    if (unknownAmount) {
+      const { outstanding } = getCardPoolBreakdown(card.id, 'BILLED', s);
+      for (const tx of s.transactions) {
+        const amount = outstanding?.get(tx.id);
+        if (!amount || tx.billingReview || !tx.billingStatement || !tx.billingDue) continue;
+        const key = tx.billingStatement + '/' + tx.billingDue;
+        if (!groups.has(key)) groups.set(key, {
+          ...statementInfo(card, tx.billingStatement, today, tx.billingDue), amount:0
+        });
+        const row = groups.get(key);
+        row.amount = round2(row.amount + amount);
+        unknownAmount = round2(unknownAmount - amount);
+      }
+    }
+    const statements = [...groups.values()].sort((a,b) => a.due.localeCompare(b.due));
+    let active = cycle.active;
+    if (active.kind === 'BILLED' && card?.billed > 0) {
+      active = statements[0] || { ...cycle.billed, due:null, dueLabel:'待核對', shortDueLabel:'待核對',
+        countdownText:'到期日待核對', daysToDue:null, isOverdue:false, isUrgent:false };
+    }
+    return { ...cycle, ...active, active, statements, unknownAmount };
   }
 
   function getAutoCardBillingBucket(card, date, today = todayISO()) {
@@ -1419,10 +1469,11 @@
     let end = chosenEnd || automatic;
     // Older callers may supply only the two-bucket selection.
     if (!chosenEnd && bucket && bucket !== getAutoCardBillingBucket(card, date)) {
-      const cycle = getCreditCardCycle(card);
+      const cycle = getCardCalendar(card);
       end = bucket === 'BILLED' ? cycle.billed.end : cycle.unbilled.end;
     }
-    return { billingStatement: end, billingBucket: end <= todayISO() ? 'BILLED' : 'UNBILLED' };
+    const info = statementInfo(card, end);
+    return { billingStatement:end, billingBucket:info.kind, billingDue:info.due };
   }
 
   function cardStatementLabel(tx) {
@@ -1439,11 +1490,15 @@
       const bucket = tx.billingBucket || 'UNBILLED';
       Object.assign(tx, cardBilling(card, tx.date, null, bucket));
       if (tx.billingStatement !== autoStatementDate(card, tx.date || todayISO())) tx.billingReview = true;
+      // A legacy bucket cannot prove a historical deadline.
+      if (bucket === 'BILLED') delete tx.billingDue;
     }
     card.lastBillingClose = cycle.billed.end;
   }
 
   function rollCardStatement(draft, card, end) {
+    // Record which purchases the funds cover before two statements share a bucket.
+    reserveCardFunding(draft, card);
     let moved = round2(card.unbilled);
     const prepayments = [];
     for (const tx of draft.transactions) {
@@ -1462,7 +1517,7 @@
         else tx.billingBucket = 'BILLED';
       }
       if (tx.cardReimbursement?.cardId === card.id && tx.cardReimbursement.bucket === 'UNBILLED') {
-        tx.cardReimbursement.bucket = 'BILLED';
+        tx.cardReimbursement.bucket = 'ALL';
       }
     }
     // Prepayments beyond the closing balance stay with the later purchases.
@@ -1483,15 +1538,50 @@
 
   function refreshCardCycles(draft) {
     for (const card of draft.cards) {
-      const cycle = getCreditCardCycle(card);
+      const cycle = getCardCalendar(card);
       if (!card.lastBillingClose) initializeCardHistory(draft, card, cycle);
-      else if (card.lastBillingClose < cycle.billed.end) rollCardStatement(draft, card, cycle.billed.end);
+      for (const tx of draft.transactions) {
+        if (tx.accountKind !== 'CARD' || tx.accountId !== card.id) continue;
+        if (!tx.billingDue && tx.billingStatement && tx.billingBucket === 'UNBILLED') {
+          tx.billingDue = statementInfo(card, tx.billingStatement).due;
+        }
+        if (!tx.billingReview || tx.billingOriginal) continue;
+        tx.billingOriginal = tx.billingBucket;
+        tx.billingSuggested = autoStatementDate(card, tx.date || todayISO());
+        tx.billingPossibleDue = statementInfo(card, tx.billingSuggested).due;
+      }
+      if (card.lastBillingClose < cycle.billed.end) rollCardStatement(draft, card, cycle.billed.end);
+      if (card.billed > 0) {
+        const { outstanding } = getCardPoolBreakdown(card.id, 'BILLED', draft);
+        for (const tx of draft.transactions) {
+          if (tx.billingDue || tx.billingReview || !outstanding.has(tx.id) || !tx.billingStatement) continue;
+          tx.billingReview = true;
+          tx.billingOriginal = tx.billingBucket;
+          tx.billingSuggested = tx.billingStatement;
+          tx.billingPossibleDue = statementInfo(card, tx.billingStatement).due;
+        }
+      }
     }
+  }
+
+  function getCardReviews(cardId, s = state) {
+    const card = s.cards.find(c => c.id === cardId);
+    if (!card) return [];
+    const pending = s.transactions.filter(tx => tx.accountKind === 'CARD' && tx.accountId === cardId && tx.billingReview);
+    if (!pending.length) return [];
+    const { outstanding } = getCardPoolBreakdown(cardId, 'ALL', s);
+    return pending.map(tx => {
+      const end = tx.billingSuggested || autoStatementDate(card, tx.date);
+      const amount = outstanding.get(tx.id) || 0;
+      return { id:tx.id, title:tx.title, date:tx.date, original:tx.billingOriginal || tx.billingBucket,
+        recorded:tx.billingStatement, recordedDue:tx.billingDue, end, due:tx.billingPossibleDue || statementInfo(card,end).due,
+        amount, protected:amount < (tx.cashPaidSettled ?? tx.settledAmount ?? tx.amount) };
+    });
   }
 
   function syncCardCycles() {
     if (!storageStatus.idbHydrated || replacing || !state.cards.some(card =>
-      !card.lastBillingClose || card.lastBillingClose < getCreditCardCycle(card).billed.end)) return;
+      !card.lastBillingClose || card.lastBillingClose < getCardCalendar(card).billed.end)) return;
     const draft = cloneState();
     refreshCardCycles(draft);
     state = draft;
@@ -1545,7 +1635,7 @@
   function getCardPoolBreakdown(cardId, bucketFilter, st) {
     const s = st || state;
     const card = (s.cards || []).find((c) => c.id === cardId);
-    if (!card) return { targetTotal: 0, pools: [], byBank: [] };
+    if (!card) return { targetTotal: 0, outstanding:new Map(), pools: [], byBank: [] };
 
     const mode = bucketFilter || 'ALL';
     const targetTotal = mode === 'BILLED'
@@ -1561,6 +1651,7 @@
     const cardEntries = s.transactions.filter(tx =>
       (tx.accountKind === 'CARD' && tx.accountId === cardId) ||
       (tx.toAccountKind === 'CARD' && tx.toAccountId === cardId)).reverse().sort((a,b) =>
+        (a.billingDue || a.billingStatement || a.date || '').localeCompare(b.billingDue || b.billingStatement || b.date || '') ||
         (a.date || '').localeCompare(b.date || '') || (a.time || '').localeCompare(b.time || ''));
     // Reconstruct the opening balance, then apply repayments to the oldest unpaid charges.
     // Replaying also covers legacy ledgers, edited payments and reversals.
@@ -1573,8 +1664,21 @@
         const effect = { id: cardId, billed: 0, unbilled: 0 };
         applyTransactionEffect({ cards: [effect], accounts: [], investments: [] }, tx, 1);
         if (!effect[field]) continue;
-        entries.push({ id: tx.id, pool: tx.poolId || '__unassigned__', amount: effect[field] });
+        entries.push({ id: tx.id, pool: tx.poolId || '__unassigned__', amount: effect[field], applications:tx.cardApplications });
         movement = round2(movement + effect[field]);
+      }
+      // Keep an advance payment on the charges it actually settled even after
+      // another statement closes. Any unmatched legacy amount still uses FIFO.
+      const byId = new Map(entries.map(entry => [entry.id,entry]));
+      for (const entry of entries) {
+        if (entry.amount >= 0 || !Array.isArray(entry.applications)) continue;
+        for (const part of entry.applications) {
+          const charge = byId.get(part.id);
+          if (!charge || charge.amount <= 0 || !(part.amount > 0)) continue;
+          const applied = Math.min(charge.amount, part.amount, -entry.amount);
+          charge.amount = round2(charge.amount - applied);
+          entry.amount = round2(entry.amount + applied);
+        }
       }
       const queue = [];
       let credit = 0;
@@ -1631,7 +1735,7 @@
           amount: targetTotal,
           bank: mainBank
         });
-      } else if (taggedPositiveSum < targetTotal - 0.01) {
+      } else if (taggedPositiveSum < targetTotal) {
         poolsList.push({
           poolId: '__unassigned__',
           poolName: '前期結轉／未分類餘額',
@@ -1639,7 +1743,7 @@
           amount: round2(targetTotal - taggedPositiveSum),
           bank: mainBank
         });
-      } else if (taggedPositiveSum > targetTotal + 0.01) {
+      } else if (taggedPositiveSum > targetTotal) {
         const ratio = targetTotal / taggedPositiveSum;
         let running = 0;
         poolsList.forEach((item, idx) => {
@@ -1686,6 +1790,60 @@
     };
   }
 
+  // Spend each transfer once, across both tabs. Reserve a transfer tied to a
+  // particular account and purchase before distributing shared funds FIFO.
+  function allocateCardFunding(s, card, breakdown = getCardPoolBreakdown(card.id, 'ALL', s)) {
+    const used = new Map();
+    const charges = [];
+    const transfers = [];
+    const banks = new Map(breakdown.pools.map(p => [p.poolId, p.bank?.key]));
+    for (const tx of [...s.transactions].reverse()) {
+      for (const use of tx.reimbursementUses || []) {
+        used.set(use.id, round2((used.get(use.id) || 0) + use.amount));
+      }
+      const cr = tx.cardReimbursement;
+      if (cr?.cardId === card.id && !cr.cleared && tx.toAccountId === breakdown.mainBank?.accountId &&
+          tx.toBalanceId === breakdown.mainBank?.balanceId) transfers.push(tx);
+      if (!breakdown.outstanding.has(tx.id)) continue;
+      charges.push({id:tx.id, key:banks.get(tx.poolId), amount:breakdown.outstanding.get(tx.id),
+        bucket:tx.billingBucket || 'UNBILLED', deadline:tx.billingDue || tx.billingStatement || tx.date || '', date:tx.date || ''});
+    }
+    charges.sort((a,b) => a.deadline.localeCompare(b.deadline) || a.date.localeCompare(b.date));
+    const result = [];
+    for (const tx of transfers) {
+      const cr = tx.cardReimbursement;
+      const key = tx.accountId + '::' + tx.balanceId;
+      let available = round2((cr.amountInCardCur ?? tx.settledAmount) - (used.get(tx.id) || 0));
+      if (available <= 0) continue;
+      const reserved = new Set(cr.chargeIds || []);
+      const eligible = charges.filter(c => c.key === key && c.amount > 0);
+      eligible.sort((a,b) => {
+        const rank = c => reserved.has(c.id) ? 0 : c.bucket === cr.bucket || cr.bucket === 'ALL' ? 1 : 2;
+        return rank(a) - rank(b);
+      });
+      for (const charge of eligible) {
+        if (available <= 0) break;
+        if (cr.bucket === 'UNBILLED' && charge.bucket !== cr.bucket && !reserved.has(charge.id)) continue;
+        const amount = Math.min(available, charge.amount);
+        result.push({id:tx.id, chargeId:charge.id, key, bucket:charge.bucket, amount});
+        available = round2(available - amount);
+        charge.amount = round2(charge.amount - amount);
+      }
+    }
+    return result;
+  }
+
+  function reserveCardFunding(draft, card) {
+    const reservations = new Map();
+    for (const part of allocateCardFunding(draft, card)) {
+      if (!reservations.has(part.id)) reservations.set(part.id, []);
+      reservations.get(part.id).push(part.chargeId);
+    }
+    for (const tx of draft.transactions) {
+      if (reservations.has(tx.id)) tx.cardReimbursement.chargeIds = reservations.get(tx.id);
+    }
+  }
+
   function getCardSettlementPlan(cardId, bucketFilter, st) {
     const s = st || state;
     const card = (s.cards || []).find((c) => c.id === cardId);
@@ -1713,21 +1871,11 @@
     const mainBank = bd.mainBank;
     const mainKey = mainBank ? mainBank.key : null;
 
-    const consumed = {};
-    for (const tx of s.transactions) {
-      for (const use of tx.reimbursementUses || []) consumed[use.id] = round2((consumed[use.id] || 0) + use.amount);
-    }
-    // Tally already-executed (uncleared) reimbursement transfers into this card's mainBank
     const reimbursedByFromKey = {};
-    (s.transactions || []).forEach((tx) => {
-      if (tx.type !== 'TRANSFER' || !tx.cardReimbursement) return;
-      const cr = tx.cardReimbursement;
-      if (cr.cardId !== cardId || cr.cleared) return;
-      if (mode !== 'ALL' && cr.bucket && cr.bucket !== 'ALL' && cr.bucket !== mode) return;
-      const fKey = `${tx.accountId}::${tx.balanceId || ''}`;
-      const amtInCard = round2(cr.amountInCardCur != null ? cr.amountInCardCur : tx.settledAmount);
-      reimbursedByFromKey[fKey] = round2((reimbursedByFromKey[fKey] || 0) + Math.max(0, amtInCard - (consumed[tx.id] || 0)));
-    });
+    for (const part of allocateCardFunding(s, card, mode === 'ALL' ? bd : undefined)) {
+      if (mode !== 'ALL' && part.bucket !== mode) continue;
+      reimbursedByFromKey[part.key] = round2((reimbursedByFromKey[part.key] || 0) + part.amount);
+    }
 
     const inboundTransfers = [];
     let mainBankSelfAmount = 0;
@@ -1759,7 +1907,7 @@
           alreadyReimbursed: doneAmt,
           remainingAmount: remAmt,
           remainingInSourceCur: remInSourceCur,
-          isDone: remAmt <= 0.01,
+          isDone: remAmt === 0,
           pools: b.pools
         });
       }
@@ -1795,28 +1943,162 @@
     };
   }
 
+  function applyReimbursements(draft, items) {
+    // items: [{ cardId, cardName, bucket, fromAccountId, fromBalanceId, toAccountId, toBalanceId, amountInCardCur, cardCurrency, note }]
+    if (!Array.isArray(items) || !items.length) return 0;
+    const today = todayISO();
+    const time = nowTimeHM();
+    let count = 0;
+
+    items.forEach((it) => {
+      const amtCard = round2(it.amountInCardCur);
+      if (amtCard <= 0 || !it.fromAccountId || !it.toAccountId) return;
+      if (it.fromAccountId === it.toAccountId && it.fromBalanceId === it.toBalanceId) return;
+
+      const fromAcc = draft.accounts.find((a) => a.id === it.fromAccountId);
+      const toAcc = draft.accounts.find((a) => a.id === it.toAccountId);
+      if (!fromAcc || !toAcc) return;
+      const fromBal = it.fromBalanceId ? fromAcc.balances.find((b) => b.id === it.fromBalanceId) : fromAcc.balances[0];
+      const toBal = it.toBalanceId ? toAcc.balances.find((b) => b.id === it.toBalanceId) : toAcc.balances[0];
+      if (!fromBal || !toBal) return;
+
+      const cardObj = draft.cards.find((c) => c.id === it.cardId);
+      const cardCur = it.cardCurrency || (cardObj ? cardObj.currency : draft.meta.baseCurrency);
+      const cardLabel = it.cardName || (cardObj ? cardObj.name : '信用卡');
+
+      const deductFromAmt = convertBetweenCurrencies(amtCard, cardCur, fromBal.currency, draft);
+      const creditToAmt = convertBetweenCurrencies(amtCard, cardCur, toBal.currency, draft);
+
+      const tx = {
+        id: uid('tx_reimb'),
+        type: 'TRANSFER',
+        title: `找數歸墊：${fromAcc.name} ➔ ${toAcc.name}`,
+        amount: deductFromAmt,
+        currency: fromBal.currency,
+        settledAmount: creditToAmt,
+        settledCurrency: toBal.currency,
+        accountKind: 'ACCOUNT',
+        accountId: fromAcc.id,
+        balanceId: fromBal.id,
+        toAccountKind: 'ACCOUNT',
+        toAccountId: toAcc.id,
+        toBalanceId: toBal.id,
+        categoryId: null,
+        subCategoryId: null,
+        subCategoryName: '',
+        poolId: null,
+        cardReimbursement: {
+          cardId: it.cardId || null,
+          bucket: it.bucket || 'ALL',
+          amountInCardCur: amtCard,
+          cleared: false
+        },
+        date: today,
+        time,
+        note: it.note || `為「${cardLabel}」主找數戶口歸墊資金`
+      };
+
+      applyTransactionEffect(draft, tx, 1);
+      draft.transactions.unshift(tx);
+      count++;
+    });
+
+    return count;
+  }
+
+  function applyCardPayments(draft, cardId, payments, targetMode) {
+    const card = draft.cards.find((c) => c.id === cardId);
+    if (!card || !Array.isArray(payments) || !payments.length) return 0;
+
+    const today = todayISO();
+    const time = nowTimeHM();
+    let count = 0;
+
+    payments.forEach(p => {
+      const payAmt = round2(p.amount);
+      if (payAmt <= 0 || !p.fromAccountId || payAmt > round2(card.billed + card.unbilled)) return;
+      const fromAcc = draft.accounts.find((a) => a.id === p.fromAccountId);
+      if (!fromAcc) return;
+      const fromBal = p.fromBalanceId
+        ? fromAcc.balances.find((b) => b.id === p.fromBalanceId)
+        : fromAcc.balances[0];
+      if (!fromBal) return;
+
+      const bankDeduct = convertBetweenCurrencies(payAmt, card.currency, fromBal.currency, draft);
+
+      let billedApplied = 0;
+      let unbilledApplied = 0;
+      if (targetMode === 'UNBILLED_FIRST') {
+        const availUnbilled = Math.max(0, round2(card.unbilled || 0));
+        unbilledApplied = Math.min(payAmt, availUnbilled);
+        billedApplied = round2(payAmt - unbilledApplied);
+      } else {
+        const availBilled = Math.max(0, round2(card.billed || 0));
+        billedApplied = Math.min(payAmt, availBilled);
+        unbilledApplied = round2(payAmt - billedApplied);
+      }
+
+      const tx = {
+        id: uid('tx_cardpay'),
+        type: 'TRANSFER',
+        title: `主戶找數 · ${card.name}`,
+        amount: bankDeduct,
+        currency: fromBal.currency,
+        settledAmount: payAmt,
+        settledCurrency: card.currency,
+        accountKind: 'ACCOUNT',
+        accountId: fromAcc.id,
+        balanceId: fromBal.id,
+        toAccountKind: 'CARD',
+        toAccountId: card.id,
+        toBalanceId: null,
+        billedApplied,
+        unbilledApplied,
+        paymentPriority: targetMode === 'UNBILLED_FIRST' ? 'UNBILLED_FIRST' : 'BILLED_FIRST',
+        reimbursementUses: [],
+        billingBucket: billedApplied > 0 && unbilledApplied === 0 ? 'BILLED' : 'UNBILLED',
+        categoryId: null,
+        subCategoryId: null,
+        subCategoryName: '',
+        poolId: null,
+        date: today,
+        time,
+        note: p.note || `由 ${fromAcc.name} 扣款找數`
+      };
+
+      assignPaymentUses(draft, tx);
+      draft.transactions.unshift(tx);
+      count++;
+    });
+
+    return count;
+  }
+
   function assignPaymentUses(draft, tx) {
     const before = getCardPoolBreakdown(tx.toAccountId, 'ALL', draft);
-    const used = new Map();
-    for (const t of draft.transactions) for (const u of t.reimbursementUses || []) {
-      used.set(u.id, round2((used.get(u.id) || 0) + u.amount));
-    }
+    const card = draft.cards.find(c => c.id === tx.toAccountId);
+    const funding = allocateCardFunding(draft, card, before);
+    tx.cardApplications = [];
     applyTransactionEffect(draft, tx, 1);
     draft.transactions.unshift(tx);
     const after = getCardPoolBreakdown(tx.toAccountId, 'ALL', draft);
     draft.transactions.shift();
-    tx.reimbursementUses = [];
-    for (const bank of before.byBank) {
-      let paid = round2(bank.amount - (after.byBank.find(b => b.key === bank.key)?.amount || 0));
-      for (const t of [...draft.transactions].reverse()) {
-        const cr = t.cardReimbursement;
-        if (paid <= 0) break;
-        if (!cr || cr.cleared || cr.cardId !== tx.toAccountId || t.accountId !== bank.accountId || t.balanceId !== bank.balanceId) continue;
-        if (cr.bucket === 'BILLED' && !tx.billedApplied || cr.bucket === 'UNBILLED' && !tx.unbilledApplied) continue;
-        const amount = Math.min(paid, round2(cr.amountInCardCur - (used.get(t.id) || 0)));
-        if (amount > 0) { tx.reimbursementUses.push({ id: t.id, amount }); paid = round2(paid - amount); }
-      }
+    const paid = new Map();
+    for (const [id, amount] of before.outstanding) {
+      const applied = round2(amount - (after.outstanding.get(id) || 0));
+      if (applied <= 0) continue;
+      paid.set(id, applied);
+      tx.cardApplications.push({id, amount:applied});
     }
+    const uses = new Map();
+    for (const part of funding) {
+      const remaining = paid.get(part.chargeId) || 0;
+      if (remaining <= 0) continue;
+      const amount = Math.min(remaining, part.amount);
+      uses.set(part.id, round2((uses.get(part.id) || 0) + amount));
+      paid.set(part.chargeId, round2(remaining - amount));
+    }
+    tx.reimbursementUses = Array.from(uses, ([id, amount]) => ({id, amount}));
   }
 
   function getAllCardsTransferPlan(bucketFilter, st) {
@@ -3122,6 +3404,7 @@
     getPendingScheduledCount,
     checkAccountDeductions,
     getCreditCardCycle,
+    getCardCalendar,
     getAutoCardBillingBucket,
     autoStatementDate,
     cardMonthEnd,
@@ -3155,8 +3438,14 @@
     validateBackup,
     hydrateFromCloudState: replaceLedger,
     async flush() { await ready; await pendingWrite; },
+    async isLedgerCurrent() {
+      await this.flush();
+      const db = await openIdb();
+      return versionOf(await readRecord(db, IDB_KEY)) === (db ? expectedDB : expectedMirror);
+    },
     retrySave() { if (storageStatus.phase === 'error' && storageStatus.idbHydrated) persist(); return pendingWrite; },
     subscribeStorage(fn) { storageListeners.add(fn); return () => storageListeners.delete(fn); },
+    async readCardUpgrade() { await ready; return readRecord(await openIdb(), CARD_UPGRADE_KEY); },
     async readRecovery() { await ready; return readRecord(await openIdb(), RECOVERY_KEY); },
 
     subscribe(fn) {
@@ -3675,7 +3964,7 @@
         autoPayBalanceId: payload.autoPayBalanceId || null,
         note: (payload.note || '').trim()
       };
-      card.lastBillingClose = getCreditCardCycle(card).billed.end;
+      card.lastBillingClose = getCardCalendar(card).billed.end;
       draft.cards.push(card);
       state = draft;
       notify();
@@ -3693,24 +3982,23 @@
         card.creditLimit = Math.max(0, round2(patch.creditLimit));
       }
       const previousDay = card.statementDay;
+      const previousDue = card.dueDay;
       if (patch.statementDay != null) card.statementDay = cardDay(patch.statementDay, 15);
       if (patch.dueDay != null) card.dueDay = cardDay(patch.dueDay, 5);
       if (patch.billed != null && Number.isFinite(Number(patch.billed))) card.billed = Math.max(0, round2(patch.billed));
       if (patch.unbilled != null && Number.isFinite(Number(patch.unbilled))) card.unbilled = Math.max(0, round2(patch.unbilled));
-      if (previousDay !== card.statementDay) {
-        const cycle = getCreditCardCycle(card);
-        card.lastBillingClose = cycle.billed.end;
+      if (previousDay !== card.statementDay || previousDue !== card.dueDay) {
+        card.lastBillingClose = getCardCalendar(card).billed.end;
         for (const tx of draft.transactions) {
-          if (tx.accountKind !== 'CARD' || tx.accountId !== cardId) continue;
-          if (tx.billingBucket === 'BILLED') {
-            if (tx.billingStatement > cycle.billed.end) tx.billingReview = true;
-            continue;
-          }
-          const expected = autoStatementDate(card, tx.date || todayISO());
-          const requested = tx.billingManual && tx.billingStatement
-            ? cardMonthEnd(card, tx.billingStatement) : expected;
-          tx.billingStatement = requested > cycle.billed.end ? requested : cycle.unbilled.end;
-          tx.billingReview = requested !== tx.billingStatement;
+          if (tx.accountKind !== 'CARD' || tx.accountId !== cardId || tx.billingBucket !== 'UNBILLED' ||
+              tx.billingManual || tx.billingReview) continue;
+          const suggested = autoStatementDate(card, tx.date || todayISO());
+          const due = statementInfo(card, suggested).due;
+          if (suggested === tx.billingStatement && due === tx.billingDue) continue;
+          tx.billingOriginal = tx.billingBucket;
+          tx.billingReview = true;
+          tx.billingSuggested = suggested;
+          tx.billingPossibleDue = due;
         }
       }
       if (patch.theme != null) card.theme = patch.theme;
@@ -3732,6 +4020,17 @@
     },
 
     syncCardCycles,
+    getCardReviews,
+
+    resolveCardReview(id, end, useSuggestion) {
+      const tx = state.transactions.find(t => t.id === id);
+      if (!tx?.billingReview) return null;
+      const review = getCardReviews(tx.accountId).find(r => r.id === id);
+      const suggested = useSuggestion ?? (end === review?.end);
+      if (!review || end !== (suggested ? review.end : review.recorded)) throw new Error('帳期已變更，請重新核對');
+      return this.updateTransaction(id, {billingStatement:end, billingReview:false,
+        billingManual:!suggested, acceptSuggestedDue:suggested});
+    },
 
     closeCardStatement(cardId) {
       const before = state.cards.find(c => c.id === cardId)?.billed || 0;
@@ -3739,157 +4038,38 @@
       return round2((state.cards.find(c => c.id === cardId)?.billed || 0) - before);
     },
 
-    executeCardReimbursements(items) {
-      // items: [{ cardId, cardName, bucket, fromAccountId, fromBalanceId, toAccountId, toBalanceId, amountInCardCur, cardCurrency, note }]
-      if (!Array.isArray(items) || !items.length) return 0;
+    executeCardReimbursements(items, expected = state) {
+      if (expected !== state) return 0;
       const draft = cloneState();
-      const today = todayISO();
-      const time = nowTimeHM();
-      let count = 0;
-
-      items.forEach((it) => {
-        const amtCard = round2(it.amountInCardCur);
-        if (amtCard <= 0 || !it.fromAccountId || !it.toAccountId) return;
-        if (it.fromAccountId === it.toAccountId && it.fromBalanceId === it.toBalanceId) return;
-
-        const fromAcc = draft.accounts.find((a) => a.id === it.fromAccountId);
-        const toAcc = draft.accounts.find((a) => a.id === it.toAccountId);
-        if (!fromAcc || !toAcc) return;
-        const fromBal = it.fromBalanceId ? fromAcc.balances.find((b) => b.id === it.fromBalanceId) : fromAcc.balances[0];
-        const toBal = it.toBalanceId ? toAcc.balances.find((b) => b.id === it.toBalanceId) : toAcc.balances[0];
-        if (!fromBal || !toBal) return;
-
-        const cardObj = draft.cards.find((c) => c.id === it.cardId);
-        const cardCur = it.cardCurrency || (cardObj ? cardObj.currency : draft.meta.baseCurrency);
-        const cardLabel = it.cardName || (cardObj ? cardObj.name : '信用卡');
-
-        const deductFromAmt = convertBetweenCurrencies(amtCard, cardCur, fromBal.currency, draft);
-        const creditToAmt = convertBetweenCurrencies(amtCard, cardCur, toBal.currency, draft);
-
-        const tx = {
-          id: uid('tx_reimb'),
-          type: 'TRANSFER',
-          title: `找數歸墊：${fromAcc.name} ➔ ${toAcc.name}`,
-          amount: deductFromAmt,
-          currency: fromBal.currency,
-          settledAmount: creditToAmt,
-          settledCurrency: toBal.currency,
-          accountKind: 'ACCOUNT',
-          accountId: fromAcc.id,
-          balanceId: fromBal.id,
-          toAccountKind: 'ACCOUNT',
-          toAccountId: toAcc.id,
-          toBalanceId: toBal.id,
-          categoryId: null,
-          subCategoryId: null,
-          subCategoryName: '',
-          poolId: null,
-          cardReimbursement: {
-            cardId: it.cardId || null,
-            bucket: it.bucket || 'ALL',
-            amountInCardCur: amtCard,
-            cleared: false
-          },
-          date: today,
-          time,
-          note: it.note || `為「${cardLabel}」主找數戶口歸墊資金`
-        };
-
-        applyTransactionEffect(draft, tx, 1);
-        draft.transactions.unshift(tx);
-        count++;
-      });
-
-      if (count > 0) {
-        state = draft;
-        notify();
-      }
+      const count = applyReimbursements(draft, items);
+      if (!count || count !== items.length) return 0;
+      state = draft;
+      notify();
       return count;
     },
 
-    payCardBill(cardId, payments, targetMode) {
+    payCardBill(cardId, payments, targetMode, expected = state) {
+      if (expected !== state) return 0;
       const draft = cloneState();
-      const card = draft.cards.find((c) => c.id === cardId);
-      if (!card || !Array.isArray(payments) || !payments.length) return 0;
-
-      const today = todayISO();
-      const time = nowTimeHM();
-      let count = 0;
-
-      payments.forEach(p => {
-        const payAmt = round2(p.amount);
-        if (payAmt <= 0 || !p.fromAccountId) return;
-        const fromAcc = draft.accounts.find((a) => a.id === p.fromAccountId);
-        if (!fromAcc) return;
-        const fromBal = p.fromBalanceId
-          ? fromAcc.balances.find((b) => b.id === p.fromBalanceId)
-          : fromAcc.balances[0];
-        if (!fromBal) return;
-
-        const bankDeduct = convertBetweenCurrencies(payAmt, card.currency, fromBal.currency, draft);
-
-        let billedApplied = 0;
-        let unbilledApplied = 0;
-        if (targetMode === 'UNBILLED_FIRST') {
-          const availUnbilled = Math.max(0, round2(card.unbilled || 0));
-          unbilledApplied = Math.min(payAmt, availUnbilled);
-          billedApplied = round2(payAmt - unbilledApplied);
-        } else {
-          const availBilled = Math.max(0, round2(card.billed || 0));
-          billedApplied = Math.min(payAmt, availBilled);
-          unbilledApplied = round2(payAmt - billedApplied);
-        }
-
-        const tx = {
-          id: uid('tx_cardpay'),
-          type: 'TRANSFER',
-          title: `主戶找數 · ${card.name}`,
-          amount: bankDeduct,
-          currency: fromBal.currency,
-          settledAmount: payAmt,
-          settledCurrency: card.currency,
-          accountKind: 'ACCOUNT',
-          accountId: fromAcc.id,
-          balanceId: fromBal.id,
-          toAccountKind: 'CARD',
-          toAccountId: card.id,
-          toBalanceId: null,
-          billedApplied,
-          unbilledApplied,
-          paymentPriority: targetMode === 'UNBILLED_FIRST' ? 'UNBILLED_FIRST' : 'BILLED_FIRST',
-          reimbursementUses: [],
-          billingBucket: billedApplied > 0 && unbilledApplied === 0 ? 'BILLED' : 'UNBILLED',
-          categoryId: null,
-          subCategoryId: null,
-          subCategoryName: '',
-          poolId: null,
-          date: today,
-          time,
-          note: p.note || `由 ${fromAcc.name} 扣款找數`
-        };
-
-        assignPaymentUses(draft, tx);
-        draft.transactions.unshift(tx);
-        count++;
-      });
-
-      if (count > 0) {
-        state = draft;
-        notify();
-      }
+      const count = applyCardPayments(draft, cardId, payments, targetMode);
+      if (!count || count !== payments.length) return 0;
+      state = draft;
+      notify();
       return count;
     },
 
-    settleCardWithReimbursements(cardId, bucket, reimburseItems, mainPayInfo, targetMode) {
-      let reimbCount = 0;
-      if (Array.isArray(reimburseItems) && reimburseItems.length > 0) {
-        reimbCount = this.executeCardReimbursements(reimburseItems);
-      }
-      let payCount = 0;
-      if (mainPayInfo && Number(mainPayInfo.amount) > 0 && mainPayInfo.fromAccountId) {
-        payCount = this.payCardBill(cardId, [mainPayInfo], targetMode || (bucket === 'UNBILLED' ? 'UNBILLED_FIRST' : 'BILLED_FIRST'));
-      }
-      return { reimbCount, payCount };
+    settleCardWithReimbursements(cardId, bucket, items, payment, targetMode, expected = state) {
+      const aborted = {reimbCount:0, payCount:0};
+      if (state !== expected) return aborted;
+      const draft = cloneState();
+      const reimbCount = applyReimbursements(draft, items || []);
+      if (reimbCount !== (items?.length || 0)) return aborted;
+      const mode = targetMode || (bucket === 'UNBILLED' ? 'UNBILLED_FIRST' : 'BILLED_FIRST');
+      const payCount = payment ? applyCardPayments(draft, cardId, [payment], mode) : 0;
+      if ((payment && !payCount) || (!payCount && !reimbCount)) return aborted;
+      state = draft;
+      notify();
+      return {reimbCount, payCount};
     },
 
     updateCardSettlementTx(txId, patch) {
@@ -4159,26 +4339,44 @@
         const changed = updated.date !== oldTx.date || updated.accountId !== oldTx.accountId;
         const chosen = patch.billingStatement || (!changed && !patch.billingBucket && oldTx.billingStatement);
         Object.assign(updated, cardBilling(card, updated.date, chosen, patch.billingBucket));
+        if (patch.acceptSuggestedDue && oldTx.billingPossibleDue) {
+          updated.billingDue = oldTx.billingPossibleDue;
+        } else if (updated.billingStatement === oldTx.billingStatement && updated.accountId === oldTx.accountId &&
+                   oldTx.billingDue && !patch.acceptSuggestedDue) updated.billingDue = oldTx.billingDue;
+        delete updated.acceptSuggestedDue;
+        if (updated.billingReview && changed && patch.billingReview !== false) {
+          throw new Error('請先確認原帳期或按新日期重新選期。');
+        }
         if (changed || updated.billingStatement !== oldTx.billingStatement) delete updated.billingReview;
+        if (!updated.billingReview) {
+          delete updated.billingOriginal;
+          delete updated.billingSuggested;
+          delete updated.billingPossibleDue;
+        }
         if (changed && !patch.billingStatement) delete updated.billingManual;
       } else {
         delete updated.billingStatement;
+        delete updated.billingDue;
         delete updated.billingReview;
         delete updated.billingManual;
       }
       if (oldTx.accountKind === 'CARD' && oldTx.accountId === updated.accountId &&
           updated.accountKind === 'CARD' && oldTx.billingBucket !== updated.billingBucket) {
         const bd = getCardPoolBreakdown(oldTx.accountId, oldTx.billingBucket || 'UNBILLED', draft);
-        if ((bd.outstanding?.get(txId) || 0) < round2(oldTx.settledAmount ?? oldTx.amount)) {
+        if ((bd.outstanding?.get(txId) || 0) < round2(oldTx.cashPaidSettled ?? oldTx.settledAmount ?? oldTx.amount)) {
           throw new Error('這筆簽帳已有還款或抵扣，請先核對原有找數紀錄，再調整帳期。');
         }
+        reserveCardFunding(draft, draft.cards.find(c => c.id === oldTx.accountId));
       }
-      applyTransactionEffect(draft, oldTx, -1);
+      // Period confirmation must never replay a policy contribution or FPDA redemption.
+      const effects = Object.hasOwn(patch, 'acceptSuggestedDue')
+        ? {cards:draft.cards, accounts:[], investments:[]} : draft;
+      applyTransactionEffect(effects, oldTx, -1);
       updated.amount = Math.abs(round2(updated.amount));
       updated.settledAmount = updated.settledAmount != null ? Math.abs(round2(updated.settledAmount)) : updated.amount;
       updated.settledCurrency = updated.settledCurrency || updated.currency;
 
-      applyTransactionEffect(draft, updated, 1);
+      applyTransactionEffect(effects, updated, 1);
       draft.transactions[idx] = updated;
       state = draft;
       notify();

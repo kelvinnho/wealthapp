@@ -1779,6 +1779,15 @@
               showToast('已取回上一份帳本');
             } catch (err) { showToast(err.message); }
           }}>取回上次還原前的帳本</button>
+          <button type="button" className="w-full px-4 py-3 text-left text-[14px]" onClick={async () => {
+            try {
+              const previous = await Store.readCardUpgrade();
+              if (!previous) return showToast('尚未建立信用卡升級快照');
+              if (!window.confirm(`取回最近一次信用卡升級前的 ${previous.transactions.length} 筆交易及整份帳本？目前帳本會存入還原點。`)) return;
+              await Store.importJSON(JSON.stringify(previous));
+              showToast('已取回升級前帳本，請重新核對帳期');
+            } catch (err) { showToast(err.message); }
+          }}>取回信用卡升級前的帳本</button>
           <input ref={fileInputRef} type="file" accept="application/json,.json" onChange={handleImportFile} className="hidden" />
 
           <button

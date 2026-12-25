@@ -310,19 +310,18 @@
     const billingAuto = !selectedStatement;
     const autoEnd = selectedCardObj ? Store.autoStatementDate(selectedCardObj, date) : null;
     const billingStatement = selectedCardObj ? selectedStatement || autoEnd : null;
-    const statement = billingStatement ? Store.statementInfo(selectedCardObj, billingStatement) : null;
+    const savedDue = selectedCardObj && editingTx?.accountId === selectedCardObj.id ? editingTx.billingDue : null;
+    const statement = billingStatement ? Store.statementInfo(selectedCardObj, billingStatement, Store.todayISO(),
+      billingStatement === editingTx?.billingStatement ? savedDue : null) : null;
     const billingBucket = statement?.kind;
     const statementChoices = useMemo(() => {
       if (!selectedCardObj || !autoEnd) return [];
-      const cycle = Store.getCreditCardCycle(selectedCardObj);
-      const ends = new Set([cycle.billed.end, cycle.unbilled.end, autoEnd, billingStatement]);
-      // Backdated entries can also belong to an adjacent historical statement.
-      if (autoEnd <= cycle.billed.end) {
-        ends.add(Store.cardMonthEnd(selectedCardObj, autoEnd, -1));
-        ends.add(Store.cardMonthEnd(selectedCardObj, autoEnd, 1));
-      }
-      return [...ends].sort().map(end => Store.statementInfo(selectedCardObj, end));
-    }, [selectedCardObj, autoEnd, billingStatement]);
+      const cycle = Store.getCardCalendar(selectedCardObj);
+      const ends = new Set([cycle.billed.end, cycle.unbilled.end, autoEnd, billingStatement,
+        Store.cardMonthEnd(selectedCardObj,autoEnd,-1), Store.cardMonthEnd(selectedCardObj,autoEnd,1)]);
+      return [...ends].sort().map(end => Store.statementInfo(selectedCardObj, end, Store.todayISO(),
+        end === editingTx?.billingStatement ? savedDue : null));
+    }, [selectedCardObj, autoEnd, billingStatement, editingTx, savedDue]);
 
     const numericAmount = useMemo(() => Math.max(0, evalCalcExpr(expr)), [expr, evalCalcExpr]);
     const hasOperator = hasCalcOp(expr);
@@ -514,7 +513,11 @@
     handleTypeSwitchRef.current = handleTypeSwitch;
 
     const updateDraftDateTime = (nextDate, nextTime) => {
-      if (date !== nextDate) setReviewBilling(false);
+      if (date !== nextDate && isCardSelected && (selectedStatement || reviewBilling)) {
+        const keep = window.confirm(`日期已改為 ${nextDate}。按「確定」保留手動帳期（${billingStatement} 截數），按「取消」恢復按新日期自動選期。`);
+        setSelectedStatement(keep ? billingStatement : null);
+        setReviewBilling(false);
+      }
       setDate(nextDate);
       setTime(nextTime);
       if (!editingTx && txType === 'EXPENSE' && !manualExpenseCategory.current) {
@@ -1025,11 +1028,11 @@
                         onClick={() => togglePanel('BILLING')}
                         className={`h-[58px] px-2 flex items-center justify-between gap-1 text-left transition min-w-0 ${panel === 'BILLING' ? activeCellClass : ''}`}
                       >
-                        <span className={`text-[14px] font-semibold truncate ${
+                        <span className={`text-[14px] font-semibold min-w-0 ${
                           billingBucket === 'BILLED' ? 'text-amber-300' : 'text-sky-300'
                         }`}>
                           <span className="block text-[13px]">{statement?.label}</span>
-                          <span className="block text-[10.5px] font-normal">{statement?.stmtDateLabel} · {statement?.shortDueLabel} 到期</span>
+                          <span className="block text-[10.5px] font-normal leading-tight whitespace-normal">{statement?.stmtDateLabel} · {statement?.shortDueLabel} 到期</span>
                         </span>
                         <span className={`text-[10.5px] px-1.5 py-0.5 rounded shrink-0 ${
                           billingAuto ? 'bg-white/10 text-zinc-300' : 'bg-amber-500/20 text-amber-300'
@@ -1575,7 +1578,7 @@
 
           {/* PANEL 5: Credit Card Billing Bucket Selector */}
           {panel === 'BILLING' && isCardSelected && (
-            <div className="h-[316px] flex flex-col">
+            <div className="h-[316px] flex flex-col" style={{maxHeight:'calc(var(--app-height, 100dvh) - 210px)'}}>
               <div className="shrink-0 px-3.5 py-2 border-b border-white/[0.06] flex items-center justify-between">
                 <span className="text-[12.5px] font-medium text-zinc-400">
                   {selectedCardObj ? `${selectedCardObj.name} · 每月 ${selectedCardObj.statementDay || 15} 日截數` : '帳期歸分'}
@@ -1584,7 +1587,7 @@
                   完成
                 </button>
               </div>
-              <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-2.5">
+              <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-3.5 space-y-2.5" data-no-swipe="true">
                 <div className="grid grid-cols-2 gap-2.5">
                   {statementChoices.map(info => (
                     <button key={info.end} type="button" aria-pressed={billingStatement === info.end}
@@ -1663,7 +1666,6 @@
                       type="button"
                       onClick={() => {
                         updateDraftDateTime(q.iso, time);
-                        if (isCardSelected) setSelectedStatement(null);
                       }}
                       className={`py-2.5 rounded-xl text-[13.5px] font-semibold border transition ${
                         date === q.iso ? 'bg-white text-black border-white' : 'bg-black/45 text-zinc-200 border-white/[0.08]'
@@ -1687,7 +1689,6 @@
                         onChange={(e) => {
                           if (e.target.value) {
                             updateDraftDateTime(e.target.value, time);
-                            if (isCardSelected) setSelectedStatement(null);
                           }
                         }}
                         aria-label="選擇日期"

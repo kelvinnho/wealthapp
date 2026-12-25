@@ -1,0 +1,114 @@
+{
+  "meta": {
+    "schemaVersion": "1.9",
+    "appVersion": "Stage 6 r16",
+    "onboardingDone": true,
+    "baseCurrency": "MOP"
+  },
+  "pools": [
+    {
+      "id": "pool_liquid",
+      "name": "日常流動",
+      "color": "#34D399",
+      "monthlyLimit": 31500,
+      "settlementAccountId": "acc_main",
+      "settlementBalanceId": "bal_main_1",
+      "note": "日常飲食、個人消費與生活開支"
+    }
+  ],
+  "categories": [],
+  "accounts": [
+    {
+      "id": "acc_mxjvzb40_ck82o",
+      "name": "Source",
+      "subtitle": "活期帳戶",
+      "type": "BANK",
+      "theme": "obsidian",
+      "balances": [
+        {
+          "id": "bal_mxjvzb40_t9a93",
+          "currency": "MOP",
+          "amount": 500,
+          "poolId": "pool_liquid",
+          "isDefaultPayment": false,
+          "interestApr": 0,
+          "interestMode": "ACCRUE",
+          "accruedInterest": 0,
+          "lastInterestDate": null
+        }
+      ],
+      "allocations": []
+    },
+    {
+      "id": "acc_mxjvzb40_q6lws",
+      "name": "Main",
+      "subtitle": "活期帳戶",
+      "type": "BANK",
+      "theme": "obsidian",
+      "balances": [
+        {
+          "id": "bal_mxjvzb40_gnt71",
+          "currency": "MOP",
+          "amount": 300,
+          "poolId": "pool_liquid",
+          "isDefaultPayment": false,
+          "interestApr": 0,
+          "interestMode": "ACCRUE",
+          "accruedInterest": 0,
+          "lastInterestDate": null
+        }
+      ],
+      "allocations": []
+    }
+  ],
+  "cards": [
+    {
+      "id": "card_mxjvzb40_yfnhu",
+      "name": "Test",
+      "last4": "",
+      "currency": "MOP",
+      "creditLimit": 50000,
+      "statementDay": 17,
+      "dueDay": 5,
+      "billed": 0,
+      "unbilled": 100,
+      "theme": "titanium",
+      "autoPayAccountId": "acc_mxjvzb40_q6lws",
+      "autoPayBalanceId": "bal_mxjvzb40_gnt71",
+      "note": ""
+    }
+  ],
+  "investments": [],
+  "wealthSnapshots": [],
+  "transactions": [
+    {
+      "id": "tx_mxjvzb40_nj0tm",
+      "type": "EXPENSE",
+      "title": "未命名紀錄",
+      "amount": 100,
+      "currency": "MOP",
+      "settledAmount": 100,
+      "settledCurrency": "MOP",
+      "accountKind": "CARD",
+      "accountId": "card_mxjvzb40_yfnhu",
+      "balanceId": null,
+      "toAccountKind": null,
+      "toAccountId": null,
+      "toBalanceId": null,
+      "categoryId": null,
+      "subCategoryId": null,
+      "subCategoryName": "",
+      "poolId": "pool_liquid",
+      "billingBucket": "UNBILLED",
+      "counterparty": "",
+      "isLoanSettled": false,
+      "settlementTxId": null,
+      "linkedLoanId": null,
+      "settlementDirection": null,
+      "date": "2026-12-12",
+      "time": "12:00",
+      "note": ""
+    }
+  ],
+  "splitRules": []
+}

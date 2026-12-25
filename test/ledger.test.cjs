@@ -100,6 +100,308 @@ test('foreign-currency settlements, wallet funding and precision preserve net wo
   await s.flush();
 });
 
+async function cardFixture({day=31, date='2026-12-24', firstCurrency='MOP'}={}) {
+  const clock = {date};
+  const indexedDB = new IDBFactory();
+  const {store:s} = await app({clock,indexedDB});
+  init(s);
+  const a = account(s,'Source',firstCurrency,500);
+  const b = account(s,'Main','MOP',300);
+  const [p,q] = s.getState().pools;
+  const link = (pool,bank) => s.updatePool(pool.id,{settlementAccountId:bank.id,settlementBalanceId:bank.balances[0].id});
+  link(p,a);
+  const card = s.addCard({name:'Card',currency:'MOP',statementDay:day,dueDay:5,
+    autoPayAccountId:b.id,autoPayBalanceId:b.balances[0].id});
+  const charge = (date,amount,pool=p,extra={}) => s.addTransaction({accountKind:'CARD',accountId:card.id,
+    type:'EXPENSE',currency:'MOP',date,amount,poolId:pool.id,...extra});
+  const fund = (amt,from=a,bucket='UNBILLED') => s.executeCardReimbursements([{cardId:card.id,bucket,
+    fromAccountId:from.id,fromBalanceId:from.balances[0].id,toAccountId:b.id,toBalanceId:b.balances[0].id,amountInCardCur:amt}]);
+  const pay = (amount,mode='BILLED_FIRST') => s.payCardBill(card.id,[{amount,fromAccountId:b.id,fromBalanceId:b.balances[0].id}],mode);
+  const remaining = (store=s) => ['BILLED','UNBILLED','ALL'].map(k=>store.getCardSettlementPlan(card.id,k).totalInboundRemaining);
+  return {s,clock,indexedDB,a,b,p,q,link,card,charge,fund,pay,remaining};
+}
+
+test('P0 closing keeps a fully funded future statement reimbursed', async () => {
+  const {s,clock,indexedDB,a,b,card,charge,fund,pay,remaining}=await cardFixture();
+  charge('2026-12-24',30);
+  charge('2027-01-03',80);
+  assert.equal(fund(110),1);
+  const transfer=s.getState().transactions[0].id;
+  clock.date='2026-12-31';
+  for(let i=0;i<2;i++){
+    s.syncCardCycles();
+    const current=s.getState().cards[0];
+    assert.deepEqual([current.billed,current.unbilled],[30,80]);
+    assert.deepEqual(remaining(),[0,0,0]);
+    assert.deepEqual([balance(s,a),balance(s,b)],[390,410]);
+  }
+  pay(15);
+  const payment=s.getState().transactions[0];
+  assert.equal(payment.reimbursementUses[0].id,transfer);
+  assert.equal(payment.reimbursementUses[0].amount,15);
+  assert.deepEqual(remaining(),[0,0,0]);
+  s.deleteTransaction(payment.id);
+  await s.flush();
+  const {store:again}=await app({clock,indexedDB});
+  assert.deepEqual(remaining(again),[0,0,0]);
+  assert.deepEqual([balance(again,a),balance(again,b)],[390,410]);
+  again.deleteTransaction(transfer);
+  assert.deepEqual(remaining(again),[30,80,110]);
+  assert.deepEqual([balance(again,a),balance(again,b)],[500,300]);
+  await again.flush();
+});
+
+test('P0 partial funding stays distinct across pools, currencies, payment priority and reversal',async()=>{
+  const {s,clock,a,b,q,link,charge,fund,pay,remaining}=await cardFixture({firstCurrency:'HKD'});
+  const c=account(s,'Other','MOP',500);
+  link(q,c);
+  charge('2026-12-24',30);
+  charge('2027-01-03',80);
+  charge('2027-01-04',20.15,q);
+  fund(50);
+  fund(10.05,c,'ALL');
+  const cash=balance(s,a);
+  clock.date='2026-12-31';
+  s.syncCardCycles();
+  assert.deepEqual(remaining(),[0,70.1,70.1]);
+  pay(25,'UNBILLED_FIRST');
+  const payment=s.getState().transactions[0];
+  assert.equal(payment.reimbursementUses[0].amount,20);
+  assert.deepEqual(remaining(),[0,65.1,65.1]);
+  s.deleteTransaction(payment.id);
+  assert.deepEqual(remaining(),[0,70.1,70.1]);
+  assert.deepEqual([balance(s,a),balance(s,b),balance(s,c)],[cash,360.05,489.95]);
+  await s.flush();
+});
+
+// Generated with r16 cfcb2fe. Only unrelated demo metadata and unused accounts were trimmed.
+const legacyCard = () => JSON.parse(fs.readFileSync(process.env.WEALTH_R16_FIXTURE || 'test/card-r16.json','utf8'));
+for (const route of ['startup','import']) {
+  test('P0 r16 review and reversible upgrade via '+route, async()=>{
+    const raw=legacyCard();
+    const clock={date:'2026-12-25'};
+    const localStorage=memory();
+    const indexedDB=new IDBFactory();
+    if(route==='startup') localStorage.setItem('wealth_pwa_state_v19',JSON.stringify(raw));
+    const {store:s}=await app({clock,localStorage,indexedDB});
+    if(route==='import') {init(s);await s.importJSON(JSON.stringify(raw));}
+    await s.flush();
+    const card=raw.cards[0], id=raw.transactions[0].id;
+    const totals=store=>[store.getState().cards[0].billed,store.getState().cards[0].unbilled];
+    assert.deepEqual(totals(s),[0,100]);
+    const [review]=s.getCardReviews(card.id);
+    assert.deepEqual([review.amount,review.original,review.end,review.due],[100,'UNBILLED','2026-12-17','2027-01-05']);
+    const snapshot=await s.readCardUpgrade();
+    assert.deepEqual(JSON.parse(JSON.stringify(snapshot)),raw);
+    const end=route==='startup'?review.end:review.recorded;
+    s.resolveCardReview(id,end);
+    const expected=route==='startup'?[100,0]:[0,100];
+    assert.deepEqual(totals(s),expected);
+    s.syncCardCycles();
+    await s.flush();
+    const {store:again}=await app({clock,localStorage,indexedDB});
+    assert.deepEqual(totals(again),expected);
+    assert.equal(again.getCardReviews(card.id).length,0);
+    assert.equal(again.getState().transactions[0].id,id);
+    assert.equal(again.getState().transactions.length,1);
+    for(const bank of raw.accounts) assert.equal(balance(again,bank),bank.balances[0].amount);
+    await again.flush();
+  });
+}
+
+test('P0 partial payment protects a legacy review until the payment is reversed',async()=>{
+  const clock={date:'2026-12-25'};
+  const {store:s}=await app({clock});init(s);
+  const raw=legacyCard();
+  await s.importJSON(JSON.stringify(raw));
+  const card=raw.cards[0],id=raw.transactions[0].id;
+  s.payCardBill(card.id,[{amount:30,fromAccountId:card.autoPayAccountId,fromBalanceId:card.autoPayBalanceId}],'UNBILLED_FIRST');
+  const payment=s.getState().transactions[0];
+  assert.equal(s.getCardReviews(card.id)[0].amount,70);
+  assert.throws(()=>s.resolveCardReview(id,'2026-12-17'),/還款/);
+  assert.equal(s.getState().cards[0].unbilled,70);
+  s.deleteTransaction(payment.id);
+  s.resolveCardReview(id,'2026-12-17');
+  assert.equal(s.getState().cards[0].billed,100);
+  await s.flush();
+});
+
+test('P1 oldest unpaid date, distinct balances, refund, payment and reversal',async()=>{
+  const {s,card,clock,charge,pay}=await cardFixture({day:17});
+  charge('2026-12-12',100);
+  charge('2026-12-20',40);
+  clock.date='2027-01-17';
+  s.syncCardCycles();
+  const cycle=()=>s.getCreditCardCycle(s.getState().cards[0],'BILLED');
+  const dues=()=>Array.from(cycle().statements,row=>[row.due,row.amount]);
+  assert.equal(cycle().due,'2027-01-05');
+  assert.equal(cycle().countdownText,'已逾期 12 天');
+  assert.deepEqual(dues(),[['2027-01-05',100],['2027-02-05',40]]);
+  pay(40);
+  assert.deepEqual(dues(),[['2027-01-05',60],['2027-02-05',40]]);
+  pay(60);
+  assert.equal(cycle().due,'2027-02-05');
+  s.deleteTransaction(s.getState().transactions[0].id);
+  const refund=charge('2026-12-16',10,undefined,{type:'INCOME'});
+  assert.deepEqual(dues(),[['2027-01-05',50],['2027-02-05',40]]);
+  s.deleteTransaction(refund.id);
+  assert.deepEqual(dues(),[['2027-01-05',60],['2027-02-05',40]]);
+  s.updateCard(card.id,{billed:110});
+  assert.equal(cycle().unknownAmount,10);
+  await s.flush();
+});
+
+test('P1 an unverified opening balance does not inherit a made-up deadline',async()=>{
+  const {s,card}=await cardFixture({day:17});
+  s.updateCard(card.id,{billed:100});
+  const info=s.getCreditCardCycle(s.getState().cards[0],'BILLED');
+  assert.equal(info.unknownAmount,100);
+  assert.equal(info.due,null);
+  assert.match(info.countdownText,/核對/);
+  await s.flush();
+});
+
+test('P1 prepaid later charges do not displace a delinquent balance after closing',async()=>{
+  const {s,clock,charge,pay,card}=await cardFixture({day:17});
+  const old=charge('2026-12-12',100);
+  const next=charge('2026-12-20',40);
+  pay(40,'UNBILLED_FIRST');
+  const payment=s.getState().transactions[0];
+  clock.date='2027-01-17';
+  s.syncCardCycles();
+  const outstanding=()=>s.getCardPoolBreakdown(card.id,'BILLED').outstanding;
+  assert.equal(outstanding().get(old.id),100);
+  assert.equal(outstanding().has(next.id),false);
+  s.deleteTransaction(payment.id);
+  assert.equal(outstanding().get(next.id),40);
+  await s.flush();
+});
+
+test('P1 changing card dates keeps confirmed periods and requires review for ambiguous open charges',async()=>{
+  for (const [date,day,change,expected] of [
+    ['2026-12-29',28,31,'2026-12-28'],['2028-02-18',17,28,'2028-02-17'],['2028-02-29',29,31,'2028-02-29']
+  ]) {
+    const {s,card,charge}=await cardFixture({day,date});
+    const closed=charge(expected,75);
+    const manual=charge(date,23,undefined,{billingManual:true,billingStatement:s.cardMonthEnd(card,date,1)});
+    const originalDue=closed.billingDue;
+    s.updateCard(card.id,{statementDay:change,dueDay:13});
+    const find=id=>s.getState().transactions.find(t=>t.id===id);
+    assert.equal(find(closed.id).billingStatement,expected);
+    assert.equal(find(closed.id).billingDue,originalDue);
+    assert.ok(!find(closed.id).billingReview);
+    assert.equal(find(manual.id).billingStatement,manual.billingStatement);
+    assert.equal(find(manual.id).billingDue,manual.billingDue);
+    await s.flush();
+  }
+  const {s,charge,card}=await cardFixture({day:28,date:'2026-12-24'});
+  const tx=charge('2026-12-12',50);
+  s.updateCard(card.id,{statementDay:17});
+  assert.equal(s.getState().transactions[0].billingStatement,tx.billingStatement);
+  assert.equal(s.getCardReviews(card.id)[0].end,'2026-12-17');
+  await s.flush();
+});
+
+test('P1 review list includes old charges beyond first 30 and preserves flags on edits',async()=>{
+  const {store:s}=await app({clock:{date:'2026-12-25'}});init(s);
+  const raw=legacyCard();
+  await s.importJSON(JSON.stringify(raw));
+  const id=raw.transactions[0].id,cardId=raw.cards[0].id;
+  for(let i=0;i<35;i++) s.addTransaction({type:'EXPENSE',accountId:cardId,accountKind:'CARD',amount:1,date:'2026-12-24'});
+  assert.equal(s.getCardReviews(cardId)[0].id,id);
+  s.updateTransaction(id,{note:'still pending'});
+  assert.equal(s.getCardReviews(cardId)[0].id,id);
+  assert.throws(()=>s.updateTransaction(id,{date:'2026-12-11'}),/確認/);
+  assert.equal(s.getCardReviews(cardId)[0].id,id);
+  await s.flush();
+});
+
+test('P1 combined payment rejects a stale quote, a missing bank and a repeated submission atomically',async()=>{
+  const {s,a,b,card,charge}=await cardFixture();
+  charge('2026-12-24',30);
+  const route={cardId:card.id,bucket:'UNBILLED',amountInCardCur:30,fromAccountId:a.id,
+    fromBalanceId:a.balances[0].id,toAccountId:b.id,toBalanceId:b.balances[0].id};
+  const pay={amount:30,fromAccountId:b.id,fromBalanceId:b.balances[0].id};
+  const submit=(bank,expected)=>s.settleCardWithReimbursements(card.id,'UNBILLED',[route],bank,'UNBILLED_FIRST',expected);
+  const before=s.getState();
+  submit({...pay,fromAccountId:'missing'},before);
+  assert.deepEqual([balance(s,a),balance(s,b)],[500,300]);
+  assert.equal(s.getState().transactions.length,1);
+  s.updateCard(card.id,{dueDay:8});
+  assert.equal(submit(pay,before).payCount,0);
+  const current=s.getState();
+  assert.equal(submit(pay,current).payCount,1);
+  assert.equal(submit(pay,current).payCount,0);
+  assert.deepEqual([balance(s,a),balance(s,b)],[470,300]);
+  assert.equal(s.getState().transactions.length,3);
+  await s.flush();
+});
+
+test('P1 a delayed posting cannot divert payment from the earlier due statement',async()=>{
+  const {s,charge,pay,card}=await cardFixture({day:17,date:'2027-01-20'});
+  const delayed=charge('2026-12-16',25,undefined,{billingStatement:'2027-01-17',billingManual:true});
+  const normal=charge('2026-12-17',30);
+  pay(30);
+  const due=s.getCardPoolBreakdown(card.id,'BILLED').outstanding;
+  assert.equal(due.has(normal.id),false);
+  assert.equal(due.get(delayed.id),25);
+  assert.equal(s.getCreditCardCycle(s.getState().cards[0],'BILLED').due,'2027-02-05');
+  await s.flush();
+});
+
+test('P1 r17 missing deadlines stay unconfirmed across restart and can be verified',async()=>{
+  const clock={date:'2027-01-17'};
+  const indexedDB=new IDBFactory();
+  const {store:s}=await app({clock,indexedDB});init(s);
+  const raw=legacyCard();
+  raw.meta.appVersion='Stage 6 r17';
+  Object.assign(raw.cards[0],{lastBillingClose:'2026-12-17',billed:100,unbilled:0});
+  Object.assign(raw.transactions[0],{billingBucket:'BILLED',billingStatement:'2026-12-17'});
+  await s.importJSON(JSON.stringify(raw));
+  const cardId=raw.cards[0].id;
+  assert.equal(s.getCardReviews(cardId)[0].amount,100);
+  assert.equal(s.getCreditCardCycle(s.getState().cards[0],'BILLED').due,null);
+  const {store:again}=await app({clock,indexedDB});
+  const review=again.getCardReviews(cardId)[0];
+  assert.equal(review.due,'2027-01-05');
+  again.resolveCardReview(review.id,review.end,true);
+  assert.equal(again.getCreditCardCycle(again.getState().cards[0],'BILLED').daysToDue,-12);
+  assert.equal(again.getCardReviews(cardId).length,0);
+  await again.flush();
+});
+
+test('P0 reviewing a policy card charge moves only the card balance',async()=>{
+  const raw=legacyCard(), clock={date:'2026-12-25'};
+  const {store:s}=await app({clock});init(s);
+  raw.investments=[{id:'test-policy',name:'Test',type:'INSURANCE',principal:15,currentValue:20,currency:'MOP'}];
+  Object.assign(raw.transactions[0],{type:'POLICY_CONTRIB',linkedPolicyId:'test-policy',cashPaidSettled:100,policyPrincipalDelta:100});
+  await s.importJSON(JSON.stringify(raw));
+  const before=JSON.stringify(s.getState().investments);
+  s.resolveCardReview(raw.transactions[0].id,'2026-12-17');
+  assert.equal(s.getState().cards[0].billed,100);
+  assert.equal(JSON.stringify(s.getState().investments),before);
+  await s.flush();
+});
+
+test('P0 correcting a funded legacy purchase carries the same reimbursement into the confirmed statement',async()=>{
+  const {s,card,charge,fund,remaining,a,b}=await cardFixture({day:17,date:'2026-12-12'});
+  const tx=charge('2026-12-12',100);
+  fund(100);
+  const raw=JSON.parse(s.exportJSON());
+  delete raw.cards[0].lastBillingClose;
+  delete raw.transactions[0].cardReimbursement.chargeIds;
+  delete raw.transactions[1].billingStatement;
+  delete raw.transactions[1].billingDue;
+  const {store:restored}=await app({clock:{date:'2026-12-25'}});
+  await restored.importJSON(JSON.stringify(raw));
+  restored.resolveCardReview(tx.id,'2026-12-17');
+  assert.deepEqual(remaining(restored),[0,0,0]);
+  assert.deepEqual([balance(restored,a),balance(restored,b)],[400,400]);
+  assert.equal(restored.getState().cards[0].id,card.id);
+  await restored.flush();
+  await s.flush();
+});
+
 test('card statement calendar clamps each month independently, including leap days and New Year', async () => {
   const {store:s} = await app({clock:{date:'2026-12-24'}});
   init(s);
