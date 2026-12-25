@@ -1,4 +1,4 @@
-// mod4_wealth.js · Stage 6 r9
+// mod4_wealth.js · Stage 6 r19
 (function () {
   'use strict';
 
@@ -26,7 +26,7 @@
     closedPositions: []
   }, null, 2);
 
-  const UNIFIED_AI_PROMPT = `請分析我上傳的金融結單 PDF，自動判斷屬於「券商／銀行股票結單」或「保險保單結單」，並嚴格按以下最新 JSON 格式（Stage 6 r9）只輸出純 JSON（數值一律為純數字、不加千分位逗號）：
+  const UNIFIED_AI_PROMPT = `請分析我上傳的金融結單 PDF，自動判斷屬於「券商／銀行股票結單」或「保險保單結單」，並嚴格按以下最新 JSON 格式（Stage 6 r19）只輸出純 JSON（數值一律為純數字、不加千分位逗號）：
 
 【情況 A：券商／銀行股票結單（IBKR、大豐銀行證券、富途等）】
 {
@@ -51,7 +51,10 @@
       "shares": 0,
       "costBasis": 0,
       "marketValue": 0,
-      "closePrice": 0
+      "closePrice": 0,
+      "startDate": null,
+      "maturityDate": null,
+      "faceValue": null
     }
   ],
   "closedPositions": [
@@ -68,6 +71,9 @@
 ※ 股票結單防呆規則：
 1. 若結單未獨立列示證券現金結餘（如銀行證券日結單），cashBalances 填 [] 以免覆寫銀行活期。
 2. closedPositions 只放「期末持股已歸零」的標的；期內部分減倉但仍持有者只計入 periodSummary.realizedPnl，切勿放入 closedPositions。
+
+3. 券商名稱、accountRef、periodStart、periodEnd 要按結單填寫，日期用 YYYY-MM-DD，年初至今結單保留完整起訖日。periodSummary 只填該期間原始總額，保留收支正負號，不能自行扣除舊結單。佣金及利息按各原幣填寫，不重複加入基準幣換算合計。
+4. IBKR 美國短期國債（Treasury Bill、BILL）填 type = "TBILL"。以 CUSIP 對照「金融工具資料」的到期日，maturityDate 填 YYYY-MM-DD。若僅有 United States Treasury B MM/DD/YY 描述，按月／日／年轉換。以交易明細確認該筆持倉的買入日，startDate 填 YYYY-MM-DD，無法確認或多批買入無單一起日則填 null，勿用結單起日。保留完整名稱及一致的 ticker，面值總額填 faceValue，切勿把成交價、成本或市值當作面值。無法確認的欄位及股票的到期日和面值均填 null。
 
 【情況 B：保險保單結單（AIA、宏利等，支援單份或多份合併）】
 {
@@ -1385,6 +1391,7 @@
                             <>
                               {bankName && <span className="opacity-60">·</span>}
                               <span>{m.impliedApr > 0 ? `年化 ${m.impliedApr}%` : inv.currency}</span>
+                              {!inv.maturityDate && <span>到期日待核對</span>}
                               {inv.maturityDate && (
                                 <>
                                   <span className="opacity-60">·</span>
@@ -1448,9 +1455,9 @@
                           />
                         </div>
                         <div className="flex items-center justify-between gap-2 text-[10.5px] text-white/90 tabular-nums">
-                          <span className="whitespace-nowrap">{inv.startDate ? `${inv.startDate} 起` : '已存進度'} ({m.progressPct}%)</span>
+                          {inv.startDate && <span className="whitespace-nowrap">{inv.startDate} 起 ({m.progressPct}%)</span>}
                           <span className="whitespace-nowrap truncate">
-                            到期 {inv.maturityDate} · 本息 {Store.formatMoney(m.maturityTotal, inv.currency)}
+                            到期 {inv.maturityDate}{m.isTBill && !inv.faceValue ? ' · 面值待核對' : ' · 本息 ' + Store.formatMoney(m.maturityTotal, inv.currency)}
                           </span>
                         </div>
                       </div>
@@ -1880,8 +1887,8 @@
                         <div className="h-full rounded-full" style={{ width: `${m.progressPct}%`, background: tMeta.color }} />
                       </div>
                       <div className="flex items-center justify-between text-[11px] text-white/75 tabular-nums">
-                        <span>起息 {focusedInv.startDate || '-'}</span>
-                        <span>到期 {focusedInv.maturityDate} ({m.progressPct}%)</span>
+                        <span>起息 {focusedInv.startDate || '待核對'}</span>
+                        <span>到期 {focusedInv.maturityDate}{focusedInv.startDate && ' (' + m.progressPct + '%)'}</span>
                       </div>
                     </div>
                   )}
@@ -3576,6 +3583,13 @@
                                 </span>
                               </div>
 
+                              {d.type === 'TBILL' && (
+                                <div className={d.maturityDate ? 'text-[11px] text-zinc-400' : 'text-[11px] text-amber-300'}>
+                                  {d.startDate && d.startDate + ' 起 · '}
+                                  {d.maturityDate ? '到期日 ' + d.maturityDate : '到期日待核對，可在持倉編輯中補填'}
+                                  {d.faceValue && ' · 面值 ' + Store.formatMoney(d.faceValue, d.currency)}
+                                </div>
+                              )}
                               {d.action === 'UPDATE' && d.before && (
                                 <div className="text-[11px] text-zinc-400 flex items-center justify-between gap-2">
                                   <span>

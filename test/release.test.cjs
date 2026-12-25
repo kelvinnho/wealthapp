@@ -18,11 +18,11 @@ test('release uses local scripts and styles, and authorizes each inline script b
   }
 });
 
-test('r18 PWA assets use a single release tag and support an offline relaunch',async()=>{
+test('r19 PWA assets use a single release tag and support an offline relaunch',async()=>{
   const root='https://fixture.example/wealth/';
   const pkg=JSON.parse(fs.readFileSync('package.json','utf8'));
   const revision=pkg.version.split('.')[2];
-  assert.ok(Number(revision)>=18);
+  assert.ok(Number(revision)>=19);
   const tag='2.2-stage6-r'+revision;
   const html=fs.readFileSync('index.html','utf8');
   const handlers={},entries=new Map();
@@ -55,9 +55,9 @@ test('r18 PWA assets use a single release tag and support an offline relaunch',a
 
 test('failed offline install rejects; activation only removes caches owned by this app',async()=>{
   const handlers={},deleted=[];const root='https://fixture.example/wealth/';
-  const current='wealth-pwa-%2Fwealth%2F:v2.2-stage6-r18';
-  const previous='wealth-pwa-%2Fwealth%2F:v2.2-stage6-r16';
-  const names=[current,previous,'other-app','wealth-pwa-%2Fother%2F:v2.2-stage6-r18','wealth-pwa-v2.2-stage6-r16'];
+  const current='wealth-pwa-%2Fwealth%2F:v2.2-stage6-r19';
+  const previous='wealth-pwa-%2Fwealth%2F:v2.2-stage6-r18';
+  const names=[current,previous,'other-app','wealth-pwa-%2Fother%2F:v2.2-stage6-r19','wealth-pwa-v2.2-stage6-r16'];
   const cache={
     async addAll(requests){
       assert.ok(requests.some(r=>r.url.includes('/assets/wealth.js')));

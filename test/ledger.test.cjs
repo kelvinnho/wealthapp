@@ -692,6 +692,94 @@ test('reports translate historical bases and aggregate individual policies witho
   assert.equal(report().sumPeriodDivBase,1.49);await s.flush();
 });
 
+function brokerPeriod(s,ref,start,end,n,broker='Interactive Brokers',date=end) {
+  const parsed=s.parseStatementSyncPayload({broker,accountRef:ref,periodStart:start,periodEnd:end,statementDate:date,
+    positions:[{ticker:'DEMO',currency:'MOP',marketValue:100+n,costBasis:100}],
+    periodSummary:{netDividends:[{currency:'MOP',net:n}],realizedPnl:[{currency:'MOP',amount:30}],
+      commissions:[{currency:'MOP',amount:-n},{currency:'USD',amount:-1}],
+      brokerInterest:[{currency:'MOP',amount:2}]}
+  });
+  return s.applyBrokerSync(parsed,{}).snap;
+}
+
+test('broker YTD uses covering period once per account while keeping both valuations',async()=>{
+  const {store:s}=await app();init(s);
+  const year={bounded:true,start:'2026-01-01',end:'2026-12-31'};
+  const report=(group='ALL')=>s.getStatementPerformance(s.getState(),year,group);
+  const first=brokerPeriod(s,'A',year.start,'2026-11-30',11);
+  const latest=brokerPeriod(s,'A',year.start,'2026-12-24',12);
+  const r=report();
+  assert.deepEqual([r.sumPeriodDivBase,r.sumPeriodRealizedBase,r.sumPeriodCommBase,r.sumPeriodInterestBase],[12,30,-20.03,2]);
+  assert.deepEqual([r.count,r.chartSeries.length,r.endingValueBase,r.valDelta],[2,2,112,1]);
+  assert.equal(r.periodNotes[first.id],'covered');
+  assert.equal(r.periodNotes[latest.id],undefined);
+  assert.equal(r.periodCoverage,'2026-01-01 至 2026-12-24');
+  brokerPeriod(s,'B',year.start,'2026-12-24',7);
+  assert.equal(report().sumPeriodDivBase,19);
+  assert.equal(report(r.groups[0].key).sumPeriodDivBase,12);
+  brokerPeriod(s,'A',year.start,'2026-12-24',14,'IBKR','2026-12-25');
+  assert.equal(report().sumPeriodDivBase,21);
+  assert.equal(report().includedAccountsCount,2);
+  await s.flush();
+});
+
+test('broker periods combine disjoint months and flag partial overlap, unknown and outside ranges',async()=>{
+  const {store:s}=await app();init(s);
+  const report=(window={bounded:false})=>s.getStatementPerformance(s.getState(),window,'ALL');
+  brokerPeriod(s,'D','2026-02-01','2026-02-28',7);
+  brokerPeriod(s,'D','2026-01-01','2026-01-31',3);
+  assert.equal(report().sumPeriodDivBase,10);
+  const partial=brokerPeriod(s,'D','2026-01-30','2026-02-03',17);
+  assert.equal(report().sumPeriodDivBase,10);
+  assert.equal(report().periodNotes[partial.id],'partial');
+  const all=brokerPeriod(s,'D','2026-01-01','2026-02-28',13);
+  assert.equal(report().sumPeriodDivBase,13);
+  const feb=report({bounded:true,start:'2026-02-01',end:'2026-02-28'});
+  assert.equal(feb.sumPeriodDivBase,7);
+  assert.equal(feb.periodNotes[all.id],'outside');
+  const missing=brokerPeriod(s,'D',null,'2026-03-01',99);
+  assert.equal(report().sumPeriodDivBase,13);
+  assert.equal(report().periodNotes[missing.id],'unknown');
+  assert.equal(report().count,5);
+  await s.flush();
+});
+
+test('broker Treasury maturity survives prompt, preview, reimport and legacy upgrade',async()=>{
+  const clock={date:'2027-01-01'};
+  const {store:s}=await app({clock});init(s);
+  const parsed=(extras={})=>s.parseStatementSyncPayload({broker:'Fixture',accountRef:'Test',periodStart:'2026-01-01',
+    statementDate:'2026-12-22',positions:[{ticker:'DEMO-BILL',type:'TBILL',name:'United States Treasury B 04/08/27',
+      currency:'USD',costBasis:95,marketValue:98,...extras}]});
+  const old=parsed();
+  assert.equal(old.positions[0].maturityDate,'2027-04-08');
+  assert.equal(s.previewBrokerSync(old).positionDiffs[0].maturityDate,'2027-04-08');
+  const {snap}=s.applyBrokerSync(old,{});
+  assert.equal(snap.items[0].maturityDate,'2027-04-08');
+  const raw=JSON.parse(s.exportJSON());
+  assert.equal(raw.investments[0].startDate,null);
+  delete raw.investments[0].maturityDate;
+  delete raw.wealthSnapshots[0].items[0].maturityDate;
+  await s.importJSON(JSON.stringify(raw));
+  const current=()=>s.getState().investments[0];
+  assert.equal(current().maturityDate,'2027-04-08');
+  assert.equal(s.getInvestmentMetrics(current()).remainingDays,97);
+  assert.equal(s.getState().wealthSnapshots[0].items[0].maturityDate,'2027-04-08');
+  const explicit=parsed({maturityDate:'2027-05-10',faceValue:100,startDate:'2026-12-18'});
+  s.applyBrokerSync(explicit,{});s.applyBrokerSync(old,{});
+  assert.equal(current().maturityDate,'2027-05-10');
+  assert.equal(current().faceValue,100);
+  assert.equal(current().startDate,'2026-12-18');
+  assert.equal(s.getState().investments.length,1);
+  assert.equal(parsed({name:'Treasury B 02/30/27'}).positions[0].maturityDate,null);
+  assert.equal(parsed({name:'Unclear 04/08/27'}).positions[0].maturityDate,null);
+  assert.equal(parsed({name:'T-Bill',maturityDate:'2028-02-29'}).positions[0].maturityDate,'2028-02-29');
+  assert.equal(parsed({name:'Stock 04/08/27',type:'STOCK_ETF'}).positions[0].maturityDate,null);
+  const prompt=fs.readFileSync('js/mod4_wealth.js','utf8').split('【情況 B')[0];
+  assert.match(prompt,/"maturityDate"/);
+  assert.match(prompt,/"faceValue"/);
+  await s.flush();
+});
+
 test('legacy backups retain account identity and payment behavior without embedding personal policy numbers', async()=>{
   const {store:s}=await app();init(s);
   const policy=s.addInvestment({type:'INSURANCE',name:'Demo',policyKind:'ILAS',policyNo:'DEMO-POLICY-X',currency:'MOP'});

@@ -1,9 +1,9 @@
-// store.js · Stage 6 r18 (IndexedDB + Light/Dark Theme + HK/MO Terminology)
+// store.js · Stage 6 r19 (IndexedDB + Light/Dark Theme + HK/MO Terminology)
 (function () {
   'use strict';
 
   const STORAGE_KEY = 'wealth_pwa_state_v19';
-  const APP_VERSION = 'Stage 6 r18';
+  const APP_VERSION = 'Stage 6 r19';
   const SCHEMA_VERSION = '1.9';
 
   const CURRENCIES = [
@@ -579,6 +579,9 @@
           lastUpdated: todayISO(),
           note: ''
         }, inv || {});
+        if (baseObj.type === 'TBILL') {
+          baseObj.maturityDate = treasuryDate(baseObj.maturityDate) || treasuryNameDate(baseObj.name, baseObj.ticker);
+        }
         if (!Array.isArray(baseObj.subHoldings)) baseObj.subHoldings = [];
         if (baseObj.type === 'INSURANCE' && baseObj.premiumAddsValue == null) {
           const last = (Array.isArray(raw.transactions) ? raw.transactions : []).filter(t =>
@@ -653,6 +656,10 @@
         if (inv && inv.id) invById.set(inv.id, inv);
       });
       next.wealthSnapshots = next.wealthSnapshots.map((sn) => {
+        if (sn?.source === 'BROKER_SYNC' && Array.isArray(sn.items)) {
+          sn = {...sn, items: sn.items.map(it => it?.type === 'TBILL' && !it.maturityDate
+            ? {...it, maturityDate: treasuryNameDate(it.name, it.ticker)} : it)};
+        }
         if (!sn || sn.scope === 'STATEMENT' || !Array.isArray(sn.items) || sn.items.length === 0) {
           return sn;
         }
@@ -2342,8 +2349,8 @@
         elapsedDays = Math.max(0, Math.min(totalDays, Math.round((todayMid.getTime() - startD.getTime()) / 86400000)));
         progressPct = Math.min(100, Math.max(0, Math.round((elapsedDays / totalDays) * 100)));
       } else {
-        totalDays = 180;
-        progressPct = isMatured ? 100 : 50;
+        totalDays = isTBill ? 0 : 180;
+        progressPct = isMatured ? 100 : (isTBill ? 0 : 50);
       }
     }
 
@@ -2511,11 +2518,26 @@
     return 'ILAS';
   }
 
+  function brokerIdentity(broker, ref) {
+    const name = String(broker || '').trim();
+    const account = String(ref || '').trim();
+    if (account && /^(?:IBKR|Interactive\s*Brokers)$/i.test(name)) {
+      return ['Interactive Brokers', account.toUpperCase()];
+    }
+    return [name, account];
+  }
+
+  function validCalendarDate(value) {
+    const iso = String(value || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null;
+    const date = new Date(iso + 'T00:00:00Z');
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0,10) === iso ? iso : null;
+  }
+
   function getSnapshotGroupKey(sn) {
     if (!sn) return 'STATEMENT';
     if (sn.source === 'POLICY_SYNC') return 'POLICY_SYNC::' + JSON.stringify((sn.items || []).map(it => it.id || it.ticker || it.name).sort());
-    const broker = String(sn.broker || sn.source || 'BROKER').trim();
-    const ref = String(sn.accountRef || sn.brokerAccountId || '').trim();
+    const [broker, ref] = brokerIdentity(sn.broker || sn.source || 'BROKER', sn.accountRef || sn.brokerAccountId);
     return ref ? `${broker}::${ref}` : broker;
   }
 
@@ -2525,6 +2547,65 @@
     const broker = String(sn.broker || '券商結單').trim();
     const ref = String(sn.accountRef || sn.brokerAccountId || '').trim();
     return ref ? `${broker} ${ref}` : broker;
+  }
+
+  // Each statement supplies totals for an inclusive interval, not daily transactions.
+  // Choose the greatest non-overlapping coverage per account. Prefer one cumulative
+  // statement over an equally complete set of shorter reports, then the newest revision.
+  function selectStatementPeriods(list, window) {
+    const byAccount = new Map();
+    const notes = Object.create(null);
+    const selected = [];
+    for (const sn of list) {
+      const ps = sn.periodSummary;
+      if (!ps || !['netDividends','realizedPnl','commissions','brokerInterest'].some(k => ps[k]?.length)) continue;
+      const key = getSnapshotGroupKey(sn);
+      if (!byAccount.has(key)) byAccount.set(key, []);
+      byAccount.get(key).push(sn);
+    }
+    for (const statements of byAccount.values()) {
+      const periods = [];
+      for (const sn of statements) {
+        const start = validCalendarDate(sn.periodStart);
+        const end = validCalendarDate(sn.periodEnd || sn.date);
+        if (!start || !end || start > end) {
+          // Preserve a lone legacy total for the all-time view only.
+          if (!sn.periodStart && end && !window.bounded && statements.length === 1) {
+            selected.push({sn});
+            notes[sn.id] = 'legacy';
+          } else notes[sn.id] = 'unknown';
+        } else if (window.bounded && (start < window.start || end > window.end)) {
+          notes[sn.id] = 'outside';
+        } else periods.push({sn,start,end});
+      }
+      // Input is newest first. Stable ordering makes the first exact tie win.
+      periods.sort((a,b) => a.end.localeCompare(b.end));
+      const best = [{days:0, count:0}];
+      for (const p of periods) {
+        let lo = 0, hi = best.length - 1;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (periods[mid].end < p.start) lo = mid + 1;
+          else hi = mid;
+        }
+        const prev = best[lo], skip = best[best.length - 1];
+        const days = prev.days + daysBetweenISO(p.start, p.end) + 1;
+        const count = prev.count + 1;
+        const use = days > skip.days || (days === skip.days &&
+          (count < skip.count || (count === skip.count && p.sn.date > skip.item.sn.date)));
+        best.push(use ? {days,count,prev,item:p} : skip);
+      }
+      const chosen = new Set();
+      for (let step = best[best.length - 1]; step.item; step = step.prev) chosen.add(step.item);
+      selected.push(...chosen);
+      for (const p of periods) {
+        if (chosen.has(p)) continue;
+        notes[p.sn.id] = Array.from(chosen).some(c => c.start <= p.start && c.end >= p.end)
+          ? 'covered' : 'partial';
+      }
+    }
+    const ranges = new Set(selected.map(p => p.start ? p.start + ' 至 ' + p.end : ''));
+    return {selected, notes, coverage:ranges.size === 1 ? [...ranges][0] : ''};
   }
 
   function getStatementPerformance(state, invWindow, stmtGroupFilter) {
@@ -2568,16 +2649,16 @@
     // Chronological ascending list for the currently selected scope ("全部結單" or single account)
     const ascRaw = [...displayList].reverse();
 
-    // Aggregate cashflow/periodSummary metrics across ALL statements in the currently selected scope
+    // Keep every valuation for the chart, even when an overlapping period total is excluded.
+    const periods = selectStatementPeriods(displayList, invWindow);
     let sumPeriodDivBase = 0;
     let sumPeriodRealizedBase = 0;
     let sumPeriodCommBase = 0;
     let sumPeriodInterestBase = 0;
     let hasPeriodMetrics = false;
 
-    displayList.forEach((sn) => {
+    periods.selected.forEach(({sn}) => {
       const ps = sn.periodSummary;
-      if (!ps) return;
       (ps.netDividends || []).forEach((d) => {
         const v = convertToBase(d.net || 0, d.currency, state);
         if (v !== 0) { sumPeriodDivBase = round2(sumPeriodDivBase + v); hasPeriodMetrics = true; }
@@ -2722,11 +2803,39 @@
       pnlDelta,
       pnlDeltaPct,
       hasPeriodMetrics,
+      periodNotes: periods.notes,
+      periodCount: periods.selected.length,
+      periodCoverage: periods.coverage,
       sumPeriodDivBase,
       sumPeriodRealizedBase,
       sumPeriodCommBase,
       sumPeriodInterestBase
     };
+  }
+
+  // IB Treasury descriptions use US month/day/year. Never infer a date from an
+  // arbitrary security name, the report dates or an unrecognised identifier.
+  function treasuryDate(value) {
+    const text = String(value || '').trim();
+    const fields = text.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})$/);
+    if (!fields) return validCalendarDate(text);
+    const [,m,d,y] = fields;
+    return validCalendarDate((y.length === 2 ? '20' + y : y) + '-' + m.padStart(2,'0') + '-' + d.padStart(2,'0'));
+  }
+
+  function treasuryNameDate(name, ticker) {
+    const candidates = new Set();
+    for (const text of [name, ticker]) {
+      const match = String(text || '').trim().match(/(?:\btreasury(?:\s+(?:b|bill|t-?bill))?|\bt-?bill|^B)\s+(\d{1,2}\/\d{1,2}\/(?:\d{2}|\d{4})|\d{4}-\d{2}-\d{2})\b/i);
+      const date = match && treasuryDate(match[1]);
+      if (date) candidates.add(date);
+    }
+    return candidates.size === 1 ? [...candidates][0] : null;
+  }
+
+  function syncedMaturity(position, existing) {
+    if (position.inferredMaturity && existing?.maturityDate) return existing.maturityDate;
+    return position.maturityDate || existing?.maturityDate || null;
   }
 
   function normalizeBrokerInvType(rawType) {
@@ -3081,16 +3190,21 @@
       const costBasis = Math.max(0, round2(cleanNumeric(p.costBasis != null ? p.costBasis : (p.principal != null ? p.principal : p.cost))));
       const marketValue = Math.max(0, round2(cleanNumeric(p.marketValue != null ? p.marketValue : (p.currentValue != null ? p.currentValue : p.value))));
       const closePrice = cleanNumeric(p.closePrice != null ? p.closePrice : p.price);
+      const type = (!p.type && /\b(?:treasury\s+(?:b|bill)|t-?bill)\b/i.test(name)) ? 'TBILL' : normalizeBrokerInvType(p.type);
+      const explicit = type === 'TBILL' ? treasuryDate(p.maturityDate || p.maturity || p.maturity_date) : validCalendarDate(p.maturityDate);
+      const inferred = type === 'TBILL' && !explicit ? treasuryNameDate(name,ticker) : null;
       return {
         ticker,
         name,
-        type: normalizeBrokerInvType(p.type),
+        type,
         currency: String(p.currency || 'USD').trim().toUpperCase(),
         shares: shares > 0 ? shares : null,
         costBasis,
         marketValue,
         closePrice: closePrice > 0 ? round2(closePrice) : null,
-        maturityDate: p.maturityDate || null,
+        maturityDate: explicit || inferred,
+        inferredMaturity: Boolean(inferred),
+        startDate: type === 'TBILL' ? validCalendarDate(p.startDate || p.purchaseDate || p.tradeDate) : null,
         faceValue: p.faceValue ? round2(cleanNumeric(p.faceValue)) : null
       };
     }).filter((p) => p.ticker || p.name);
@@ -3131,12 +3245,20 @@
   }
 
   function brokerOwner(parsed) {
-    return JSON.stringify([String(parsed.broker || '').trim(), String(parsed.accountRef || '').trim()]);
+    return JSON.stringify(brokerIdentity(parsed.broker, parsed.accountRef));
+  }
+
+  function sameBrokerOwner(owner, parsed) {
+    if (owner === brokerOwner(parsed)) return true;
+    try {
+      const [broker, ref] = JSON.parse(owner);
+      return brokerOwner({broker, accountRef:ref}) === brokerOwner(parsed);
+    } catch { return false; }
   }
 
   function matchesOwner(item, parsed, accountId, st) {
     if (accountId && item.linkedAccountId && accountId !== item.linkedAccountId) return false;
-    if (item.statementOwner) return item.statementOwner === brokerOwner(parsed);
+    if (item.statementOwner) return sameBrokerOwner(item.statementOwner, parsed);
     const previous = (st.wealthSnapshots || []).find(sn => sn.source === 'BROKER_SYNC' && sn.items?.some(it => it.id === item.id));
     if (previous) return brokerOwner(previous) === brokerOwner(parsed);
     return Boolean(accountId && item.linkedAccountId === accountId);
@@ -3154,7 +3276,7 @@
   function snapshotIdentity(sn) {
     const group = sn.source === 'POLICY_SYNC'
       ? (sn.items || []).map(it => it.id || it.ticker || it.name).sort()
-      : [sn.broker || '', sn.accountRef || sn.brokerAccountId || ''];
+      : brokerIdentity(sn.broker, sn.accountRef || sn.brokerAccountId);
     return JSON.stringify([sn.source, group, sn.date, sn.periodStart || '', sn.periodEnd || '']);
   }
 
@@ -3180,6 +3302,10 @@
           ticker: p.ticker || existing.ticker,
           name: existing.name || p.name,
           currency: p.currency,
+          type: p.type,
+          maturityDate: syncedMaturity(p,existing),
+          startDate: existing.startDate || p.startDate,
+          faceValue: p.faceValue || existing.faceValue,
           before: {
             shares: existing.shares,
             costBasis: round2(existing.principal || 0),
@@ -3198,6 +3324,10 @@
           ticker: p.ticker,
           name: p.name,
           currency: p.currency,
+          type: p.type,
+          maturityDate: syncedMaturity(p),
+          startDate: p.startDate,
+          faceValue: p.faceValue,
           before: null,
           after: {
             shares: p.shares,
@@ -3230,7 +3360,7 @@
       } else {
         const tk = String(cp.ticker || '').trim().toUpperCase();
         const alreadyInLedger = (s.transactions || []).some(
-          (t) => t.type === 'INVEST_SETTLEMENT' && (t.statementOwner ? t.statementOwner === brokerOwner(parsed) : t.broker === parsed.broker && (t.accountId || null) === (brokerAccountId || null)) &&
+          (t) => t.type === 'INVEST_SETTLEMENT' && (t.statementOwner ? sameBrokerOwner(t.statementOwner, parsed) : t.broker === parsed.broker && (t.accountId || null) === (brokerAccountId || null)) &&
             String(t.ticker || '').trim().toUpperCase() === tk &&
             t.date === cp.closedDate
         );
@@ -5385,7 +5515,8 @@
             existing.shares = p.shares;
             existing.principal = p.costBasis;
             existing.currentValue = p.marketValue;
-            if (p.maturityDate) existing.maturityDate = p.maturityDate;
+            existing.maturityDate = syncedMaturity(p, existing);
+            if (!existing.startDate && p.startDate) existing.startDate = p.startDate;
             if (p.faceValue) existing.faceValue = p.faceValue;
             if (brokerAccId) {
               existing.linkedAccountId = brokerAccId;
@@ -5409,7 +5540,7 @@
               shares: p.shares,
               apr: null,
               faceValue: p.faceValue || null,
-              startDate: parsed.periodStart || syncDate,
+              startDate: p.type === 'TBILL' ? (p.startDate || null) : (parsed.periodStart || syncDate),
               maturityDate: p.maturityDate || null,
               closedDate: null,
               realizedPnl: 0,
@@ -5433,6 +5564,9 @@
             type: syncedInv.type,
             currency: syncedInv.currency,
             shares: syncedInv.shares,
+            startDate: syncedInv.startDate,
+            maturityDate: syncedInv.maturityDate,
+            faceValue: syncedInv.faceValue,
             principal: round2(p.costBasis || 0),
             currentValue: round2(p.marketValue || 0)
           });
@@ -5455,7 +5589,7 @@
             const cur = cp.currency || 'USD';
             const pnl = round2(cp.realizedPnl || 0);
             const alreadyInLedger = draft.transactions.some(
-              (t) => t.type === 'INVEST_SETTLEMENT' && (t.statementOwner ? t.statementOwner === brokerOwner(parsed) : t.broker === parsed.broker && (t.accountId || null) === (brokerAccId || null)) &&
+              (t) => t.type === 'INVEST_SETTLEMENT' && (t.statementOwner ? sameBrokerOwner(t.statementOwner, parsed) : t.broker === parsed.broker && (t.accountId || null) === (brokerAccId || null)) &&
                 String(t.ticker || '').trim().toUpperCase() === tk &&
                 t.date === closedD
             );

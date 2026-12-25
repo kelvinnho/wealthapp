@@ -1297,6 +1297,8 @@
             { id: 'd180p', label: '6 個月以上', color: '#A78BFA', principalBase: 0, interestBase: 0, items: [] }
           ];
 
+      termBuckets.push({ id:'unknown', label:'到期日待核對', color:'#94A3B8', principalBase:0, interestBase:0, items:[] });
+
       // ---- B. Policies (Split into ILAS vs SAVINGS + Closed Policies, Time-Scoped!) ----
       const ilasList = [];
       const savingsList = [];
@@ -1391,7 +1393,7 @@
         if (!isClosed) {
           const liveValB = Store.convertToBase(m.marketValue, cur, state);
           if (inv.type === 'FIXED_DEPOSIT' || inv.type === 'TBILL') {
-            const rem = m.remainingDays != null ? m.remainingDays : 180;
+            const rem = m.remainingDays;
             if (rem <= 90) liqShortBase = Store.round2(liqShortBase + liveValB);
             else liqLongBase = Store.round2(liqLongBase + liveValB);
           } else {
@@ -1443,7 +1445,9 @@
 
             let bIdx = 0;
             let statusTag = '';
-            if (invWindow.bounded) {
+            if (!isClosed && m.remainingDays == null) {
+              bIdx = termBuckets.length - 1;
+            } else if (invWindow.bounded) {
               if (isClosed) {
                 bIdx = 0;
                 statusTag = '已結清';
@@ -1455,7 +1459,7 @@
                 statusTag = (invStart >= invWindow.start && invStart <= invWindow.end) ? '期內開立' : '跨期持有';
               }
             } else {
-              const rem = m.remainingDays != null ? m.remainingDays : 180;
+              const rem = m.remainingDays;
               bIdx = rem <= 30 ? 0 : rem <= 90 ? 1 : rem <= 180 ? 2 : 3;
             }
 
@@ -1714,6 +1718,14 @@
     const statementPerf = useMemo(() => Store.getStatementPerformance(state, invWindow, stmtGroupFilter),
       [state, invWindow, stmtGroupFilter]);
 
+    const periodNoteText = {
+      covered: '已由另一份結單涵蓋，期內業績不重複計算',
+      partial: '涵蓋期間部分重疊，無法拆分，未計入期內業績',
+      outside: '涵蓋期間超出所選範圍，未計入期內業績',
+      unknown: '涵蓋日期不足或無效，未計入期內業績',
+      legacy: '只有一份舊結單，按原額計入，涵蓋日期待核對'
+    };
+    const periodFlags = Object.values(statementPerf.periodNotes);
     const cfSavingsBadge = formatSavingsBadge(cashflowData.inc, cashflowData.net, cashflowData.savingsRate);
 
     return (
@@ -2937,7 +2949,7 @@
                                   </div>
                                   <div className="text-[10.5px] text-zinc-400 mt-0.5">
                                     {it.startDate !== '-' ? `${it.startDate} 起 · ` : ''}
-                                    {it.isClosed ? `結清 ${it.maturityDate}` : `到期 ${it.maturityDate} (${it.isMatured ? '已到期' : `${it.remainingDays}天`})`}
+                                    {it.isClosed ? `結清 ${it.maturityDate}` : it.remainingDays == null ? '到期日待核對' : `到期 ${it.maturityDate} (${it.isMatured ? '已到期' : `${it.remainingDays}天`})`}
                                     {it.apr > 0 ? ` · ${it.apr}%` : ''}
                                   </div>
                                 </div>
@@ -3158,7 +3170,7 @@
                         {statementPerf.count > 0
                           ? (statementPerf.activeGroupKey === 'ALL'
                               ? `共 ${statementPerf.count} 份 · ${statementPerf.includedAccountsCount} 戶`
-                              : `共 ${statementPerf.count} 期`)
+                              : `共 ${statementPerf.count} 份`)
                           : '暫無結單'}
                       </span>
                     </div>
@@ -3171,7 +3183,7 @@
                       <>
                         <div className="text-[11px] text-zinc-400 tabular-nums">
                           {statementPerf.hasTrend
-                            ? `統計區間：${statementPerf.firstPt.date} ➔ ${statementPerf.lastPt.date}${statementPerf.activeGroupKey === 'ALL' ? '（各戶最新結單合併計算）' : ''}`
+                            ? `持倉比較：${statementPerf.firstPt.date} ➔ ${statementPerf.lastPt.date}${statementPerf.activeGroupKey === 'ALL' ? '（各戶最新結單合併計算）' : ''}`
                             : `結單日期：${statementPerf.lastPt.date}`}
                         </div>
 
@@ -3211,6 +3223,15 @@
                         </div>
 
                         {/* Aggregated Period Settlement Metrics (Realized PnL, Dividends, Interest, Commissions) */}
+                        {(statementPerf.periodCount > 0 || periodFlags.length > 0) && (
+                          <div className="text-[11px] text-zinc-400 leading-relaxed tabular-nums">
+                            期內業績採用 {statementPerf.periodCount} 份結單
+                            {statementPerf.periodCoverage && ' · ' + statementPerf.periodCoverage}
+                            {periodFlags.includes('covered') && <div>同一戶口已涵蓋的期間只計一次</div>}
+                            {periodFlags.some(v => v !== 'covered') &&
+                              <div className="text-amber-300">部分結單期間需核對，詳見下方結單，合計可能不完整。</div>}
+                          </div>
+                        )}
                         {statementPerf.hasPeriodMetrics && (
                           <div className="divide-y divide-white/[0.06] text-[12px] tabular-nums border-t border-white/[0.06] pt-1">
                             {statementPerf.sumPeriodRealizedBase !== 0 && (
@@ -3335,6 +3356,12 @@
                               </div>
                             </div>
 
+                            {statementPerf.periodNotes[sn.id] && (
+                              <div className={statementPerf.periodNotes[sn.id] === 'covered'
+                                ? 'text-[11px] text-zinc-400' : 'text-[11px] text-amber-300'}>
+                                {periodNoteText[statementPerf.periodNotes[sn.id]]}
+                              </div>
+                            )}
                             {/* Statement-Only Holdings Value & PnL */}
                             <div className="grid grid-cols-2 gap-2">
                               <div className="p-2.5 rounded-xl bg-black/45 border border-white/[0.06]">
@@ -3442,7 +3469,7 @@
                                               </div>
                                               <div className="text-[10px] text-zinc-500">
                                                 成本 {Store.formatMoney(it.principal, it.currency)}
-                                                {it.shares ? ` · ${it.shares} 股` : ''}
+                                                {it.type === 'TBILL' ? ' · ' + (it.maturityDate ? '到期 ' + it.maturityDate : '到期日待核對') : it.shares ? ` · ${it.shares} 股` : ''}
                                               </div>
                                             </div>
                                             <FullMoney amount={it.currentValue} currency={it.currency} size="sm" className="font-bold text-white shrink-0" />
